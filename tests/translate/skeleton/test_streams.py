@@ -1,7 +1,10 @@
 """Skeleton translator tests — stream pipeline rewrites."""
 
+import pytest
+
 from tests.translate.skeleton.helpers import (
     CFG,
+    assert_module_executes,
     assert_valid_python,
     translate_source,
     translate_source_with_diagnostics,
@@ -962,3 +965,409 @@ def test_stream_item_name_falls_back_for_non_identifier_source() -> None:
 
     assert _stream_item_name("x", ctx) == "item"
     assert _stream_item_name("123", ctx) == "item"
+
+
+def _run_int_stream(pipeline: str, values: list[int | None]) -> tuple[object, list[int]]:
+    """Translate one ``xs.stream()`` pipeline, execute it and return its result."""
+    result = translate_source_with_diagnostics(
+        f"""
+        import java.util.*;
+        import java.util.stream.Collectors;
+
+        class C {{
+            static List<Integer> run(List<Integer> xs, Mapper f, int mapped) {{
+                return xs.stream(){pipeline};
+            }}
+        }}
+        """,
+    )
+    assert result.diagnostics.unhandled == []
+    assert_valid_python(result.source)
+    namespace: dict[str, object] = {}
+    exec(compile(result.source, "<translated>", "exec"), namespace)
+    calls: list[int] = []
+
+    class Mapper:
+        def apply(self, value: int) -> int:
+            calls.append(value)
+            return value + 1
+
+    output = namespace["C"].run(values, Mapper(), 100)
+    return output, calls
+
+
+@pytest.mark.parametrize(
+    ("pipeline", "expected"),
+    [
+        (".map(x -> x + 1).map(y -> y * 2)", [4, 6, 8]),
+        (".map(x -> x + 1).map(y -> y * 2).map(z -> z - 1)", [3, 5, 7]),
+        (".map(x -> x + 1).map(x -> x * 2).map(x -> x - 1)", [3, 5, 7]),
+        (".map(x -> x + 1).filter(y -> y * 2 > 4)", [3, 4]),
+        (".map(x -> x + 1).filter(y -> y > 2).map(z -> z * 2)", [6, 8]),
+        (".filter(x -> x > 1).map(y -> y + 1).map(z -> z * 2)", [6, 8]),
+        (".map(x -> x + 1).map(y -> y > 2 ? y : 0)", [0, 3, 4]),
+        (".map(x -> x + 1).map(y -> y * mapped)", [200, 300, 400]),
+        (".map(x -> x + 1).map(y -> y % 2).distinct()", [0, 1]),
+        (".map(x -> x + 1).filter(y -> y > 2).sorted()", [3, 4]),
+    ],
+)
+def test_stream_steps_after_map_use_the_mapped_value(pipeline: str, expected: list[int]) -> None:
+    output, _calls = _run_int_stream(f"{pipeline}.collect(Collectors.toList())", [1, 2, 3])
+    assert output == expected
+
+
+@pytest.mark.parametrize(
+    "pipeline",
+    [
+        ".map(x -> f.apply(x)).map(y -> y * y)",
+        ".map(x -> f.apply(x)).filter(y -> y > 0)",
+        ".map(x -> f.apply(x)).map(y -> 5)",
+    ],
+)
+def test_stream_mapper_runs_once_per_element(pipeline: str) -> None:
+    _output, calls = _run_int_stream(f"{pipeline}.collect(Collectors.toList())", [1, 2, 3])
+    assert calls == [1, 2, 3]
+
+
+def test_stream_filter_runs_before_the_mapper_it_guards() -> None:
+    output, calls = _run_int_stream(
+        ".filter(x -> x != null).map(x -> f.apply(x)).map(y -> y * 2).collect(Collectors.toList())",
+        [1, None, 3],
+    )
+    assert output == [4, 8]
+    assert calls == [1, 3]
+
+
+_NODE_SOURCE = """
+    import java.util.*;
+    import java.util.stream.Collectors;
+
+    class C {{
+        static List<Object> run(List<Node> nodes) {{
+            return nodes.stream(){pipeline}.collect(Collectors.toList());
+        }}
+    }}
+"""
+
+
+class _Node:
+    def __init__(
+        self, name: str, parent: "_Node | None" = None, tags: tuple[str, ...] = ()
+    ) -> None:
+        self.name = name
+        self.parent = parent
+        self.tags = tags
+
+    def get_name(self) -> str:
+        return self.name
+
+    def get_parent(self) -> "_Node | None":
+        return self.parent
+
+    def is_root(self) -> bool:
+        return self.parent is None
+
+    def get_tags(self) -> tuple[str, ...]:
+        return self.tags
+
+
+@pytest.mark.parametrize(
+    ("pipeline", "expected"),
+    [
+        (".map(Node::getParent).map(Node::getName)", ["root", "mid"]),
+        (".map(n -> n.getParent()).map(Node::getName)", ["root", "mid"]),
+        (".map(Node::getParent).filter(Node::isRoot).map(Node::getName)", ["root"]),
+        (".map(n -> n.getParent()).flatMap(p -> p.getTags().stream())", ["r", "m"]),
+        (
+            ".filter(n -> !n.isRoot()).map(n -> n.getParent()).flatMap(p -> p.getTags().stream())",
+            ["r", "m"],
+        ),
+    ],
+)
+def test_stream_references_after_map_use_the_mapped_value(
+    pipeline: str, expected: list[str]
+) -> None:
+    result = translate_source_with_diagnostics(_NODE_SOURCE.format(pipeline=pipeline))
+    assert result.diagnostics.unhandled == []
+    namespace: dict[str, object] = {}
+    exec(compile(result.source, "<translated>", "exec"), namespace)
+    root = _Node("root", tags=("r",))
+    mid = _Node("mid", root, ("m",))
+    nodes = [mid, _Node("leaf", mid)]
+    if pipeline.startswith(".filter"):
+        nodes.append(root)
+    assert namespace["C"].run(nodes) == expected
+
+
+def test_stream_filter_guards_a_following_flatmap() -> None:
+    result = translate_source_with_diagnostics(
+        _NODE_SOURCE.format(pipeline=".filter(n -> n != null).flatMap(n -> n.getTags().stream())"),
+    )
+    namespace: dict[str, object] = {}
+    exec(compile(result.source, "<translated>", "exec"), namespace)
+    assert namespace["C"].run([None, _Node("a", tags=("x",))]) == ["x"]
+
+
+@pytest.mark.parametrize(
+    ("steps", "reason"),
+    [
+        (
+            ".map(x -> x + 1).filter(y -> y > 2).collect(Collectors.groupingBy(z -> z % 2))",
+            "Collectors.groupingBy after map requires mapped-value helper",
+        ),
+        (
+            ".map(x -> x + 1).filter(y -> y > 2).collect(Collectors.toMap(k -> k, v -> v))",
+            "Collectors.toMap after map requires mapped-value helper",
+        ),
+        (
+            ".flatMap(x -> x.parts().stream()).collect(Collectors.groupingBy(z -> z % 2))",
+            "Collectors.groupingBy after flatMap requires flattened-value helper",
+        ),
+        (
+            ".flatMap(x -> x.parts().stream()).collect(Collectors.toMap(k -> k, v -> v))",
+            "Collectors.toMap after flatMap requires flattened-value helper",
+        ),
+        (
+            ".map(x -> x + 1).filter(y -> y > 2).sorted((a, b) -> b - a)"
+            ".collect(Collectors.toList())",
+            "sorted comparator after map requires mapped-value translation",
+        ),
+    ],
+)
+def test_stream_helpers_do_not_lose_earlier_steps(steps: str, reason: str) -> None:
+    """These helpers loop over the source only, so an earlier step must stay a gap."""
+    result = translate_source_with_diagnostics(
+        f"""
+        import java.util.*;
+        import java.util.stream.Collectors;
+
+        class C {{
+            static Object run(List<Integer> xs) {{
+                return xs.stream(){steps};
+            }}
+        }}
+        """,
+    )
+    assert reason in [item.reason for item in result.diagnostics.unhandled]
+
+
+def test_stream_mapped_value_keeps_the_java_parameter_name() -> None:
+    result = translate_source_with_diagnostics(
+        """
+        import java.util.*;
+        import java.util.stream.Collectors;
+
+        class C {
+            static List<Integer> run(List<Integer> xs) {
+                return xs.stream().map(x -> x + 1).map(total -> total * 2)
+                    .collect(Collectors.toList());
+            }
+        }
+        """,
+    )
+    assert "return [total * 2 for item in xs for total in [item + 1]]" in result.source
+
+
+def test_stream_generated_name_does_not_hide_a_captured_value() -> None:
+    result = translate_source_with_diagnostics(
+        """
+        import java.util.*;
+        import java.util.stream.Collectors;
+
+        class C {
+            static List<String> run(List<Node> nodes, String mapped) {
+                return nodes.stream().map(Node::getParent).map(Node::getName)
+                    .filter(name -> name.equals(mapped)).collect(Collectors.toList());
+            }
+        }
+        """,
+    )
+    namespace: dict[str, object] = {}
+    exec(compile(result.source, "<translated>", "exec"), namespace)
+    root = _Node("root")
+    nodes = [_Node("mid", root), _Node("leaf", _Node("mid", root))]
+    assert namespace["C"].run(nodes, "root") == ["root"]
+
+
+def test_nested_stream_generated_name_does_not_hide_the_outer_value() -> None:
+    result = translate_source_with_diagnostics(
+        """
+        import java.util.*;
+        import java.util.stream.Collectors;
+
+        class C {
+            static List<Object> run(List<Node> nodes, List<Node> others) {
+                return nodes.stream().map(Node::getParent).filter(Node::isRoot)
+                    .map(outer -> others.stream().map(Node::getParent).filter(Node::isRoot)
+                        .filter(inner -> inner != outer).collect(Collectors.toList()))
+                    .collect(Collectors.toList());
+            }
+        }
+        """,
+    )
+    namespace: dict[str, object] = {}
+    exec(compile(result.source, "<translated>", "exec"), namespace)
+    first, second = _Node("first"), _Node("second")
+    nodes = [_Node("a", first)]
+    others = [_Node("b", first), _Node("c", second)]
+    assert namespace["C"].run(nodes, others) == [[second]]
+
+
+def test_stream_renamed_parameter_does_not_hide_a_captured_value() -> None:
+    result = translate_source_with_diagnostics(
+        """
+        import java.util.*;
+        import java.util.stream.Collectors;
+
+        class C {
+            static List<Integer> run(List<Integer> xs, int item_2) {
+                return xs.stream().map(x -> x + 1).filter(item -> item > item_2)
+                    .collect(Collectors.toList());
+            }
+        }
+        """,
+    )
+    namespace: dict[str, object] = {}
+    exec(compile(result.source, "<translated>", "exec"), namespace)
+    assert namespace["C"].run([1, 2, 3], 2) == [3, 4]
+
+
+@pytest.mark.parametrize(
+    ("step", "expected"),
+    [
+        ("filter(self -> self > this.threshold)", [3, 4]),
+        ("filter(math -> Math.sqrt(math) > threshold - 0.5)", [3, 4]),
+        ("map(cast -> (Integer) cast)", [2, 3, 4]),
+        (
+            'filter(_j2py_string_value -> String.valueOf(_j2py_string_value).equals("3"))',
+            [3],
+        ),
+    ],
+)
+def test_stream_parameter_does_not_hide_a_name_the_translation_adds(
+    step: str, expected: list[int]
+) -> None:
+    result = translate_source_with_diagnostics(
+        f"""
+        import java.util.*;
+        import java.util.stream.Collectors;
+
+        class C {{
+            int threshold = 2;
+            List<Object> run(List<Integer> xs) {{
+                return xs.stream().map(x -> x + 1).{step}.collect(Collectors.toList());
+            }}
+        }}
+        """,
+    )
+    namespace = assert_module_executes(result.source)
+    assert namespace["C"]().run([1, 2, 3]) == expected, result.source
+
+
+@pytest.mark.parametrize(
+    ("params", "pipeline", "args", "expected"),
+    [
+        pytest.param(
+            "List<Node> nodes, String group_item",
+            "nodes.stream().map(n -> n.getParent()).flatMap(group -> group.getTags().stream())"
+            ".filter(tag -> !tag.equals(group_item))",
+            ([_Node("a", _Node("p", tags=("x", "y")))], "x"),
+            ["y"],
+            id="flatmap-after-map",
+        ),
+        pytest.param(
+            "List<Node> nodes, String node_item",
+            "nodes.stream().flatMap(n -> n.getTags().stream())"
+            ".filter(tag -> !tag.equals(node_item))",
+            ([_Node("a", tags=("x", "y"))], "x"),
+            ["y"],
+            id="flatmap",
+        ),
+        pytest.param(
+            "List<Integer> xs, int item",
+            "xs.stream().filter(x -> x > item)",
+            ([1, 2, 3], 2),
+            [3],
+            id="source-item",
+        ),
+        pytest.param(
+            "List<Integer> xs, int Limit",
+            "xs.stream().map(x -> x + 1).filter(limit -> limit > Limit)",
+            ([1, 2, 3], 2),
+            [3, 4],
+            id="capitalised-parameter",
+        ),
+        pytest.param(
+            "List<Integer> xs, List<Integer> ys",
+            "xs.stream().map(x -> ys.stream().map(y -> x * 10 + y).collect(Collectors.toList()))",
+            ([1, 2], [3, 4]),
+            [[13, 14], [23, 24]],
+            id="nested-stream",
+        ),
+    ],
+)
+def test_stream_loop_names_do_not_hide_values_in_scope(
+    params: str, pipeline: str, args: tuple[object, ...], expected: list[object]
+) -> None:
+    result = translate_source_with_diagnostics(
+        f"""
+        import java.util.*;
+        import java.util.stream.Collectors;
+
+        class C {{
+            static List<Object> run({params}) {{
+                return {pipeline}.collect(Collectors.toList());
+            }}
+        }}
+        """,
+    )
+    namespace: dict[str, object] = {}
+    exec(compile(result.source, "<translated>", "exec"), namespace)
+    assert namespace["C"].run(*args) == expected, result.source
+
+
+def test_stream_loop_names_ignore_member_names_and_lambda_parameters() -> None:
+    python_source, _coverage = translate_source(
+        """
+        import java.util.*;
+        import java.util.stream.Collectors;
+
+        class C {
+            static List<String> run(List<Row> labels) {
+                return labels.stream().filter(label -> label.label().isEmpty())
+                    .map(row -> row.label()).collect(Collectors.toList());
+            }
+        }
+        """,
+    )
+    assert "for label in labels" in python_source
+
+
+def test_stream_parameter_that_is_not_a_python_name_gets_a_generated_one() -> None:
+    output, _calls = _run_int_stream(
+        ".map(x -> x + 1).filter($value -> $value > 2).collect(Collectors.toList())", [1, 2, 3]
+    )
+    assert output == [3, 4]
+
+
+@pytest.mark.parametrize(
+    "step", ["map(b -> b.length)", "filter(b -> b != null)", "flatMap(b -> b.stream())"]
+)
+@pytest.mark.parametrize("mapper", ["Arrays.copyOf(x.data(), 4)", "x = x.next()"])
+def test_stream_mapped_value_that_cannot_be_bound_is_a_gap(mapper: str, step: str) -> None:
+    """Python has no assignment expression inside a loop's iterable."""
+    result = translate_source_with_diagnostics(
+        f"""
+        import java.util.*;
+        import java.util.stream.Collectors;
+
+        class C {{
+            static Object run(List<Node> xs) {{
+                return xs.stream().map(x -> {mapper}).{step}.collect(Collectors.toList());
+            }}
+        }}
+        """,
+    )
+    assert "mapped value with an assignment cannot be reused by a later stream step" in [
+        item.reason for item in result.diagnostics.unhandled
+    ]
