@@ -16,7 +16,10 @@ from j2py.translate.expr.lambdas import (
     is_class_literal_reference,
     translate_class_literal_reference,
 )
+from j2py.translate.java_types import FLOATING_MATH_METHODS
+from j2py.translate.node_utils import first_child_by_type
 from j2py.translate.rules.naming import translate_field_name, translate_method_name
+from j2py.translate.rules.types import translate_type
 
 IntermediateHandler: TypeAlias = Callable[
     [JavaNode, JavaNode | None, "StreamPipelineState", TranslationContext],
@@ -42,14 +45,33 @@ class StreamPipelineState:
     current_expr: str
     loops: tuple[StreamLoop, ...]
     post_ops: list[tuple[str, str | None]]
+    # The collector runs the step arguments inside its helper, but the caller
+    # evaluates the stream source before passing it to the helper.
+    step_arguments: tuple[JavaNode, ...]
     # Names a loop variable must not reuse, because a later step can refer to them.
     reserved: frozenset[str]
+    element_java_type: str | None = None
     # The current item is a mapped value bound by its own loop clause.
     is_bound: bool = False
 
     @property
     def is_mapped(self) -> bool:
         return self.is_bound or self.current_expr != self.item_name
+
+    def mapper_type(self, arg: JavaNode) -> str | None:
+        """Keep the source type for captures and type-sensitive mapper calls."""
+        body = arg.child_by_field("body")
+        if body is None:
+            return None
+        if _stream_parameter_type(arg, None):
+            return self.element_java_type
+        for node in body.find_all("lambda_expression", "method_invocation"):
+            if node.type == "lambda_expression":
+                return self.element_java_type
+            name = node.child_by_field("name")
+            if name and (name.text in FLOATING_MATH_METHODS or name.text == "valueOf"):
+                return self.element_java_type
+        return None
 
     def unused_name(self, stem: str) -> str:
         return _unused_name(stem, self.reserved | {loop.item_name for loop in self.loops})
@@ -60,6 +82,7 @@ class StreamPipelineState:
             item_name=item_name,
             current_expr=item_name,
             loops=(*self.loops, StreamLoop(item_name, iterable)),
+            element_java_type=None,
             is_bound=is_bound,
         )
 
@@ -73,6 +96,7 @@ class StreamPipelineState:
 
 def initial_stream_state(
     source: str,
+    element_java_type: str | None,
     item_stem: str,
     operations: list[tuple[str, JavaNode | None]],
     ctx: TranslationContext,
@@ -84,7 +108,9 @@ def initial_stream_state(
         current_expr=item_name,
         loops=(StreamLoop(item_name, source),),
         post_ops=[],
+        step_arguments=tuple(arg for _, arg in operations if arg is not None),
         reserved=reserved,
+        element_java_type=element_java_type,
     )
 
 
@@ -152,6 +178,38 @@ def _referenced_names(node: JavaNode) -> Iterator[str]:
             yield from _referenced_names(child)
 
 
+def _stream_helper_captures(
+    node: JavaNode, ctx: TranslationContext, expressions: tuple[JavaNode, ...]
+) -> tuple[str, str] | None:
+    """Pass enclosing lambda values used by the helper's expressions into its scope."""
+    referenced = {name for expr in expressions for name in _referenced_names(expr)}
+    captures: dict[str, str] = {}
+    parent = node.node.parent
+    while parent is not None and parent.type not in {
+        "method_declaration",
+        "constructor_declaration",
+    }:
+        if parent.type == "lambda_expression":
+            params = JavaNode(parent, node.source).child_by_field("parameters")
+            if params is not None:
+                for raw, name, hint in _lambda_parameters(params, ctx):
+                    if raw in referenced:
+                        # An earlier map or flatMap may have changed the element's
+                        # Java width. Python annotations cannot distinguish int and long.
+                        if raw not in ctx.variable_java_types:
+                            return None
+                        alias = ctx.expression_aliases.get(raw, name)
+                        captures[alias] = hint or ctx.variable_types.get(raw, "Any")
+        parent = parent.parent
+
+    arguments = ", ".join(captures)
+    if not captures or not ctx.cfg.emit_type_hints:
+        return arguments, arguments
+    for hint in captures.values():
+        ctx.diagnostics.imports.need_type_annotation(hint)
+    return ", ".join(f"{name}: {hint}" for name, hint in captures.items()), arguments
+
+
 def translate_stream_intermediates(
     node: JavaNode,
     operations: list[tuple[str, JavaNode | None]],
@@ -187,7 +245,7 @@ def _translate_map_intermediate(
     if bound is None:
         return None
     state = bound
-    mapped = _stream_map_expression(arg, state.item_name, ctx)
+    mapped = _stream_map_expression(arg, state.item_name, ctx, state.mapper_type(arg))
     if mapped is None:
         return None
     return replace(state, current_expr=mapped)
@@ -208,7 +266,7 @@ def _translate_filter_intermediate(
     if bound is None:
         return None
     state = bound
-    predicate = _stream_map_expression(arg, state.item_name, ctx)
+    predicate = _stream_map_expression(arg, state.item_name, ctx, state.element_java_type)
     if predicate is None:
         return None
     return state.with_filter(predicate)
@@ -404,8 +462,38 @@ def _apply_stream_post_ops(
     return base
 
 
-def _stream_map_expression(arg: JavaNode, item_name: str, ctx: TranslationContext) -> str | None:
+def _stream_parameter_type(arg: JavaNode, inferred: str | None) -> str | None:
+    """A Function<? super T, ...> lambda may declare a supertype of the item."""
+    if arg.type != "lambda_expression":
+        return inferred
+    params = arg.child_by_field("parameters")
+    formal = first_child_by_type(params, "formal_parameter") if params else None
+    if formal is None:
+        return inferred
+    declared = formal.child_by_field("type")
+    if declared is None or declared.text == "var":
+        return inferred
+    # Java also permits array dimensions after the parameter name.
+    dims = formal.child_by_field("dimensions")
+    return declared.text + (dims.text if dims else "")
+
+
+def _stream_map_expression(
+    arg: JavaNode, item_name: str, ctx: TranslationContext, element_type: str | None = None
+) -> str | None:
     if arg.type == "lambda_expression":
+        params = arg.child_by_field("parameters")
+        parameter = _stream_parameter_type(arg, element_type)
+        names = _lambda_parameters(params, ctx) if parameter and params is not None else []
+        if parameter and len(names) == 1:
+            raw = names[0][0]
+            ctx = replace(
+                ctx,
+                expression_aliases=ctx.expression_aliases.copy(),
+                stream_element_types={**ctx.stream_element_types, raw: element_type},
+                variable_java_types={**ctx.variable_java_types, raw: parameter},
+                variable_types={**ctx.variable_types, raw: translate_type(parameter, ctx.cfg)},
+            )
         return _lambda_body_expression(arg, ctx, default_alias=item_name)
     if arg.type == "method_reference":
         if is_class_literal_reference(arg):
