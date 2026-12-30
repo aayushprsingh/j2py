@@ -295,6 +295,8 @@ def _translate_integer_static_call(
     args: list[str],
     ctx: TranslationContext,
 ) -> str | None:
+    if method_name == "compare" and len(args) == 2 and ctx.expression_aliases:
+        return _checked_read(node, "_j2py_integer_compare", args, ctx)
     return _translate_integer_call(method_name, args, ctx)
 
 
@@ -677,6 +679,13 @@ def _translate_index_of_call(
     args: str,
     ctx: TranslationContext,
 ) -> str | None:
+    if (
+        receiver_nodes
+        and receiver_nodes[0].text in ctx.expression_aliases
+        and java_expression_type(receiver_nodes[0], ctx) in {"String", "java.lang.String"}
+        and len(arg_expressions) in {1, 2}
+    ):
+        return _checked_read(node, "_j2py_index_of", [receiver, *arg_expressions], ctx)
     if args and not raw_receiver.split(".")[-1][:1].isupper():
         return f"{receiver}.find({args})"
     return None
@@ -795,7 +804,12 @@ def _translate_integer_call(
     ctx: TranslationContext,
 ) -> str | None:
     if method_name == "compare" and len(args) == 2:
-        return f"({args[0]} > {args[1]}) - ({args[0]} < {args[1]})"
+        if all(arg.isidentifier() for arg in args):
+            # A method invocation binds as one operand, including under unary minus.
+            return f"(({args[0]} > {args[1]}) - ({args[0]} < {args[1]}))"
+        # Keep each conditional grouped and evaluate each key only once.
+        ctx.diagnostics.imports.need_line("from j2py_runtime import _j2py_integer_compare")
+        return f"_j2py_integer_compare({args[0]}, {args[1]})"
     if method_name == "parseInt" and len(args) in {1, 2}:
         return f"int({', '.join(args)})"
     if method_name == "valueOf" and len(args) in {1, 2}:

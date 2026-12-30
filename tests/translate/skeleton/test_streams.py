@@ -204,28 +204,476 @@ def test_stream_pipeline_sorted_and_distinct() -> None:
     assert_valid_python(python_source)
 
 
-def test_stream_pipeline_sorted_with_key() -> None:
-    """Phase 2: .sorted(Comparator) with simple method ref key."""
-    python_source, coverage = translate_source(
+@pytest.mark.parametrize(
+    ("comparator", "values", "expected"),
+    [
+        ("(a, b) -> b - a", [1, 2, 3], [3, 2, 1]),
+        ("(left, right) -> right - left", [], []),
+        ("(a, b) -> b - a", [-2147483648, 1], [-2147483648, 1]),
+        ("(a, b) -> (a % 2) - (b % 2)", [3, 2, 4, -1, 1], [-1, 2, 4, 3, 1]),
+        ("(Integer x, Integer y) -> Integer.compare(y, x)", [1, 3, -2], [3, 1, -2]),
+        ("Integer::compare", [3, 1, 2], [1, 2, 3]),
+        ("(a, b) -> -Integer.compare(a, b)", [2, 1], [2, 1]),
+        ("(a, b) -> Integer.compare(a, b) * -1", [1, 2], [2, 1]),
+        ("(a, b) -> Integer.compare(a < 0 ? -1 : 1, b < 0 ? -1 : 1)", [1, -1], [-1, 1]),
+        ("", [3, 1, 2], [1, 2, 3]),
+    ],
+)
+def test_stream_pipeline_sorted_order(
+    comparator: str, values: list[int], expected: list[int]
+) -> None:
+    result = translate_source_with_diagnostics(
+        f"""
+        import java.util.List;
+
+        class Streams {{
+            static List<Integer> run(List<Integer> xs) {{
+                return xs.stream().sorted({comparator}).toList();
+            }}
+        }}
+        """,
+    )
+    assert result.diagnostics.unhandled == []
+    run = assert_module_executes(result.source)["Streams"].run
+    assert run(values) == expected
+    if not comparator:
+        assert "cmp_to_key" not in result.source
+
+
+@pytest.mark.parametrize("comparator", ["Integer::compare", "(a, b) -> Integer.compare(a, b)"])
+@pytest.mark.parametrize("nested", [False, True])
+def test_stream_sorted_declared_integer_needs_a_project_comparator(
+    comparator: str, nested: bool
+) -> None:
+    cfg = CFG.model_copy(deep=True)
+    cfg.import_map["example.Integer"] = ""
+    owner = "java.lang.Integer" if nested else "example.Integer"
+    declaration = (
+        "static class Integer { static int compare(int a, int b) { return b - a; } }"
+        if nested
+        else ""
+    )
+    result = translate_source_with_diagnostics(
+        f"""
+        import {owner};
+        import java.util.List;
+        class C {{
+            {declaration}
+            static List<java.lang.Integer> run(List<java.lang.Integer> xs) {{
+                return xs.stream().sorted({comparator}).toList();
+            }}
+        }}
+        """,
+        cfg,
+    )
+    # A project comparator may order descending even when its name is Integer.
+    run = assert_module_executes(result.source)["C"].run
+    with pytest.raises(NotImplementedError, match="Integer"):
+        run([1, 2])
+    assert any("sorted comparator" in d.reason for d in result.diagnostics.unhandled)
+
+
+def test_stream_sorted_explicit_java_lang_integer_wins_over_project_import() -> None:
+    cfg = CFG.model_copy(deep=True)
+    cfg.import_map["example.Integer"] = ""
+    result = translate_source_with_diagnostics(
+        """
+        import example.Integer;
+        import java.util.List;
+        class C {
+            static List<java.lang.Integer> run(List<java.lang.Integer> xs) {
+                return xs.stream().sorted(java.lang.Integer::compare).toList();
+            }
+        }
+        """,
+        cfg,
+    )
+    assert not result.diagnostics.unhandled
+    assert assert_module_executes(result.source)["C"].run([2, 1]) == [1, 2]
+
+
+@pytest.mark.parametrize("comparator", ["Integer::compare", "(a, b) -> Integer.compare(a, b)"])
+def test_stream_sorted_local_integer_is_not_a_jdk_method(comparator: str) -> None:
+    result = translate_source_with_diagnostics(
+        f"""
+        import java.util.List;
+        class C {{
+            static List<Integer> run(List<Integer> xs) {{
+                class Integer {{
+                    static int compare(int a, int b) {{ return b - a; }}
+                }}
+                return xs.stream().sorted({comparator}).toList();
+            }}
+        }}
+        """
+    )
+    run = assert_module_executes(result.source)["C"].run
+    with pytest.raises(NotImplementedError, match="Integer"):
+        run([1, 2])
+    assert any("sorted comparator" in d.reason for d in result.diagnostics.unhandled)
+
+
+@pytest.mark.parametrize(
+    ("parameters", "expected"),
+    [
+        ("Object a, Object b", [2, 1]),
+        ("Integer a, Integer b", [1, 2]),
+        ("var a, var b", [1, 2]),
+        ("a, b", [1, 2]),
+    ],
+)
+def test_stream_sorted_parameter_types_choose_the_comparison(
+    parameters: str, expected: list[int]
+) -> None:
+    result = translate_source_with_diagnostics(
+        f"""
+        import java.util.List;
+
+        class C {{
+            static int rank(Object n) {{ return 0; }}
+            static int rank(Integer n) {{ return n; }}
+            static int rank(Long n) {{ return 1; }}
+
+            static List<Integer> run(List<Integer> xs) {{
+                return xs.stream().sorted(({parameters}) -> C.rank(a) - C.rank(b)).toList();
+            }}
+        }}
+        """
+    )
+    run = assert_module_executes(result.source)["C"].run
+    assert run([2, 1]) == expected
+
+
+@pytest.mark.parametrize(
+    ("key", "values", "expected"),
+    [
+        ('indexOf("x")', ["😀x", "ax"], ["ax", "😀x"]),
+        ('indexOf("x", 2)', ["😀x", "ax"], ["ax", "😀x"]),
+        ("indexOf(120)", ["😀x", "ax"], ["ax", "😀x"]),
+        ("indexOf(0x1F600)", ["a😀", "😀"], ["😀", "a😀"]),
+        ("indexOf(0xDE00)", ["a😀", "😀"], ["😀", "a😀"]),
+        ('indexOf("", 99)', ["😀", "a"], ["a", "😀"]),
+        ('indexOf("x", -1)', ["ax", "xx"], ["xx", "ax"]),
+    ],
+)
+def test_stream_sorted_string_index_key_uses_utf16(
+    key: str, values: list[str], expected: list[str]
+) -> None:
+    result = translate_source_with_diagnostics(
+        f"""
+        import java.util.List;
+        class C {{
+            static List<String> run(List<String> xs) {{
+                return xs.stream().sorted((a, b) -> Integer.compare(a.{key}, b.{key})).toList();
+            }}
+        }}
+        """
+    )
+    run = assert_module_executes(result.source)["C"].run
+    assert run(values) == expected
+    assert not result.diagnostics.unhandled
+
+
+@pytest.mark.parametrize("op", ["<<", ">>", ">>>"])
+def test_stream_sorted_shift_keys_need_signed_width_review(op: str) -> None:
+    result = translate_source_with_diagnostics(
+        f"""
+        import java.util.List;
+        class C {{
+            static List<Integer> run(List<Integer> xs) {{
+                return xs.stream().sorted((a, b) -> Integer.compare(a {op} 1, b {op} 1)).toList();
+            }}
+        }}
+        """
+    )
+    run = assert_module_executes(result.source)["C"].run
+    # Java wraps 1073741824 << 1 to -2147483648. An unbounded shift reverses the order.
+    with pytest.raises(NotImplementedError):
+        run([0, 1073741824])
+    assert any("sorted comparator" in d.reason for d in result.diagnostics.unhandled)
+
+
+@pytest.mark.parametrize("comparator", ["Integer::compare", "(a, b) -> -Integer.compare(a, b)"])
+def test_stream_sorted_integer_compare_rejects_null_when_compared(comparator: str) -> None:
+    cfg = CFG.model_copy(deep=True)
+    cfg.exception_map["java.lang.NullPointerException"] = "LookupError"
+    result = translate_source_with_diagnostics(
+        f"""
+        import java.util.List;
+        class C {{
+            static List<Integer> run(List<Integer> xs) {{
+                return xs.stream().sorted({comparator}).toList();
+            }}
+        }}
+        """,
+        cfg,
+    )
+    run = assert_module_executes(result.source)["C"].run
+    assert run([None]) == [None]
+    with pytest.raises(LookupError):
+        run([1, None])
+
+
+def test_stream_sorted_integer_compare_evaluates_keys_once() -> None:
+    result = translate_source_with_diagnostics(
         """
         import java.util.List;
-        import java.util.stream.Collectors;
+        import java.util.function.ToIntFunction;
 
-        public class Streams {
-            public List<Item> byName(List<Item> items) {
-                return items.stream()
-                        .sorted(Item::getName)
-                        .collect(Collectors.toList());
+        class C {
+            static List<Integer> run(List<Integer> xs, ToIntFunction<Integer> score) {
+                return xs.stream().sorted((a, b) ->
+                    Integer.compare(score.applyAsInt(a), score.applyAsInt(b))).toList();
             }
         }
         """,
     )
+    assert not result.diagnostics.unhandled
+    run = assert_module_executes(result.source)["C"].run
+    calls: list[int] = []
 
-    assert coverage == 1.0
-    assert "sorted(" in python_source
-    assert "key=lambda " in python_source  # or similar
-    assert "__j2py_todo__" not in python_source
-    assert_valid_python(python_source)
+    class Score:
+        def apply_as_int(self, x: int) -> int:
+            calls.append(x)
+            return x
+
+    assert run([2, 1], Score()) == [1, 2]
+    assert calls == [1, 2]
+
+
+@pytest.mark.parametrize("comparator", ["Integer::compare", "(a, b) -> Integer.compare(a, b)"])
+def test_stream_sorted_shadowed_integer_is_not_the_jdk_comparator(comparator: str) -> None:
+    result = translate_source_with_diagnostics(
+        """
+        import java.util.Comparator;
+        import java.util.List;
+
+        class C {
+            static List<Integer> run(List<Integer> xs, Comparator<Integer> Integer) {
+                return xs.stream().sorted(COMPARATOR).toList();
+            }
+        }
+        """.replace("COMPARATOR", comparator),
+    )
+    run = assert_module_executes(result.source)["C"].run
+
+    class Descending:
+        def compare(self, left: int, right: int) -> int:
+            return right - left
+
+    with pytest.raises(NotImplementedError, match="Integer"):
+        run([1, 2], Descending())
+    assert any("sorted comparator" in d.reason for d in result.diagnostics.unhandled)
+
+
+def test_nested_sort_unknown_mapped_capture_width_is_a_gap() -> None:
+    result = translate_source_with_diagnostics(
+        """
+        import java.util.List;
+
+        class C {
+            static List<List<Integer>> run(List<Integer> xs, List<Integer> ys) {
+                return xs.stream().map(x -> x + 0).map(t -> ys.stream()
+                        .sorted((a, b) -> t + 1 < 0 ? b - a : a - b).toList()).toList();
+            }
+        }
+        """,
+    )
+    run = assert_module_executes(result.source)["C"].run
+    # Java wraps the captured Integer addition, so the inner list must be [2, 1].
+    with pytest.raises(NotImplementedError, match="t"):
+        run([2147483647], [1, 2])
+    assert any("sorted comparator" in d.reason for d in result.diagnostics.unhandled)
+
+
+@pytest.mark.parametrize("local", ["", "int item = 1;"])
+@pytest.mark.parametrize("hints", [True, False])
+def test_nested_sort_captures_outer_stream_element(local: str, hints: bool) -> None:
+    cfg = CFG.model_copy(deep=True)
+    cfg.emit_type_hints = hints
+    result = translate_source_with_diagnostics(
+        """
+        import java.util.*;
+        import java.util.stream.Collectors;
+
+        class C {
+            static List<List<Integer>> run(List<Integer> xs, List<Integer> ys) {
+                LOCAL
+                return xs.stream().map(x -> ys.stream()
+                        .sorted((a, b) -> x > 0 ? a - b : b - a).toList()).toList();
+            }
+        }
+        """.replace("LOCAL", local),
+        cfg,
+    )
+    assert not result.diagnostics.unhandled
+    run = assert_module_executes(result.source)["C"].run
+    assert run([-1, 1], [1, 2]) == [[2, 1], [1, 2]]
+
+
+def test_nested_sort_preserves_outer_integer_width() -> None:
+    result = translate_source_with_diagnostics(
+        """
+        import java.util.*;
+        import java.util.stream.Collectors;
+
+        class C {
+            static List<List<Integer>> run(List<? extends Integer> xs, List<Integer> ys) {
+                return xs.stream().map(x -> ys.stream()
+                        .sorted((a, b) -> x + 1 < 0 ? b - a : a - b).toList()).toList();
+            }
+        }
+        """,
+    )
+    assert not result.diagnostics.unhandled
+    run = assert_module_executes(result.source)["C"].run
+    assert run([2147483647], [1, 2]) == [[2, 1]]
+
+
+def test_stream_sorted_bounded_integers_preserve_comparator_overflow() -> None:
+    result = translate_source_with_diagnostics(
+        """
+        import java.util.List;
+
+        class C {
+            static List<? extends Integer> run(List<? extends Integer> xs) {
+                return xs.stream().sorted((a, b) -> b - a).toList();
+            }
+        }
+        """,
+    )
+    run = assert_module_executes(result.source)["C"].run
+    assert run([-2147483648, 1]) == [-2147483648, 1]
+    assert not result.diagnostics.unhandled
+
+
+def test_stream_sorted_comparator_names_do_not_hide_parameters() -> None:
+    result = translate_source_with_diagnostics(
+        """
+        import java.util.List;
+
+        class C {
+            static List<Integer> run(List<Integer> xs, int _j2py_cmp_to_key) {
+                return xs.stream().sorted((aB, a_b) -> (a_b - aB) * _j2py_cmp_to_key).toList();
+            }
+        }
+        """,
+    )
+    assert not result.diagnostics.unhandled
+    run = assert_module_executes(result.source)["C"].run
+    assert run([3, 1, 2], 1) == [3, 2, 1]
+    assert run([3, 1, 2], -1) == [1, 2, 3]
+
+
+def test_stream_sorted_comparator_captures_and_distinct() -> None:
+    result = translate_source_with_diagnostics(
+        """
+        import java.util.List;
+        import java.util.stream.Collectors;
+
+        class C {
+            static List<Integer> run(List<Integer> items, boolean reverse) {
+                return items.stream().distinct()
+                    .sorted((a, b) -> reverse ? b - a : a - b)
+                    .collect(Collectors.toList());
+            }
+        }
+        """,
+    )
+    assert not result.diagnostics.unhandled
+    run = assert_module_executes(result.source)["C"].run
+    assert run([1, 3, 1, 2], True) == [3, 2, 1]
+    assert run([1, 3, 1, 2], False) == [1, 2, 3]
+
+
+@pytest.mark.parametrize(
+    ("comparator", "reverse"),
+    [("String::compareTo", False), ("(a, b) -> b.compareTo(a)", True)],
+)
+def test_stream_sorted_string_comparator_uses_utf16(comparator: str, reverse: bool) -> None:
+    result = translate_source_with_diagnostics(
+        """
+        import java.util.List;
+        import java.util.stream.Collectors;
+
+        class C {
+            static String run(List<String> words) {
+                return words.stream().sorted(COMPARATOR).collect(Collectors.joining("|"));
+            }
+        }
+        """.replace("COMPARATOR", comparator),
+    )
+    assert not result.diagnostics.unhandled
+    run = assert_module_executes(result.source)["C"].run
+    # Java compares the high surrogate of U+10000 before the BMP character U+E000.
+    ordered = ["a", "aa", "\ud800", "\U00010000", "😀", "\ue000"]
+    assert run(["\ue000", "aa", "😀", "\U00010000", "a", "\ud800"]) == "|".join(
+        reversed(ordered) if reverse else ordered
+    )
+
+
+@pytest.mark.parametrize(
+    "comparator",
+    ["order", "Comparator.reverseOrder()", "(x, y) -> { return y - x; }", "C::byScore"],
+)
+def test_untranslated_stream_comparator_is_a_gap(comparator: str) -> None:
+    result = translate_source_with_diagnostics(
+        """
+        import java.util.Comparator;
+        import java.util.List;
+
+        class C {
+            static int byScore(Integer x, Integer y) { return y - x; }
+
+            static List<Integer> run(List<Integer> xs, Comparator<Integer> order) {
+                return xs.stream().sorted(COMPARATOR).toList();
+            }
+        }
+        """.replace("COMPARATOR", comparator),
+    )
+    assert result.coverage < 1.0
+    assert any("sorted comparator" in d.reason for d in result.diagnostics.unhandled)
+    assert "return sorted([item for item in xs])" not in result.source
+    assert_valid_python(result.source)
+
+
+def test_comparator_needing_a_local_switch_helper_is_a_gap() -> None:
+    result = translate_source_with_diagnostics(
+        """
+        import java.util.List;
+
+        class C {
+            static List<String> run(List<String> xs) {
+                return xs.stream().sorted((a, b) -> switch (a) {
+                    case String s when !s.isEmpty() -> s.length() - b.length();
+                    default -> -b.length();
+                }).toList();
+            }
+        }
+        """,
+    )
+    run = assert_module_executes(result.source)["C"].run
+    with pytest.raises(NotImplementedError, match="switch"):
+        run(["ab", "a"])
+    assert any("sorted comparator" in d.reason for d in result.diagnostics.unhandled)
+    assert "_j2py_switch_" not in result.source
+    assert "_j2py_utf16_length" not in result.source
+
+
+def test_untranslated_string_comparison_is_a_gap() -> None:
+    result = translate_source_with_diagnostics(
+        """
+        import java.util.List;
+
+        class C {
+            static List<String> run(List<String> words) {
+                return words.stream().sorted((a, b) -> a.compareToIgnoreCase(b)).toList();
+            }
+        }
+        """,
+    )
+    assert any("sorted comparator" in d.reason for d in result.diagnostics.unhandled)
+    assert_valid_python(result.source)
 
 
 def test_stream_sorted_before_map_falls_back_to_preserve_order() -> None:
@@ -252,6 +700,140 @@ def test_stream_sorted_before_map_falls_back_to_preserve_order() -> None:
     )
     assert "return sorted([item.get_name() for item in items])" not in result.source
     assert_valid_python(result.source)
+
+
+@pytest.mark.parametrize(
+    "chain",
+    [
+        ".sorted(order).map(x -> x + 1).collect(Collectors.toList())",
+        ".sorted((a, b) -> b - a).map(x -> x + 1).collect(Collectors.toList())",
+        ".sorted(order).collect(Collectors.toSet())",
+        ".sorted((a, b) -> b - a).collect(Collectors.toSet())",
+    ],
+)
+def test_rejected_stream_sort_discards_its_helpers_and_imports(chain: str) -> None:
+    result = translate_source_with_diagnostics(
+        f"""
+        import java.util.Comparator;
+        import java.util.List;
+        import java.util.stream.Collectors;
+
+        public class Streams {{
+            public static Object apply(List<Integer> xs, Comparator<Integer> order,
+                                       boolean useOrder) {{
+                if (useOrder) {{
+                    return xs.stream(){chain};
+                }}
+                return xs.stream().sorted().collect(Collectors.toList());
+            }}
+        }}
+        """
+    )
+
+    assert any("requires order-" in item.reason for item in result.diagnostics.unhandled)
+    streams = assert_module_executes(result.source)["Streams"]
+    assert streams.apply([3, 1, 2], None, False) == [1, 2, 3]
+    assert "__j2py_todo__" not in result.source
+    assert "_j2py_cmp_to_key" not in result.source
+    assert "def _j2py_compare_" not in result.source
+
+
+def test_rejected_stream_sort_keeps_only_the_retranslated_source_helper() -> None:
+    result = translate_source_with_diagnostics(
+        """
+        import java.util.List;
+        import java.util.stream.Collectors;
+
+        public class Streams {
+            public static List<Integer> apply(List<Integer> xs, boolean again) {
+                if (again) {
+                    return xs.stream().sorted((a, b) -> b - a).collect(Collectors.toList())
+                            .stream().sorted().map(x -> x + 1).collect(Collectors.toList());
+                }
+                return xs.stream().sorted((a, b) -> a - b).collect(Collectors.toList());
+            }
+        }
+        """
+    )
+
+    assert any("requires order-" in item.reason for item in result.diagnostics.unhandled)
+    streams = assert_module_executes(result.source)["Streams"]
+    assert streams.apply([3, 1, 2], False) == [1, 2, 3]
+    assert result.source.count("def _j2py_compare_") == 2
+
+
+def test_stream_alias_does_not_replace_a_later_local() -> None:
+    result = translate_source_with_diagnostics(
+        """
+        import java.util.List;
+        import java.util.stream.Collectors;
+
+        public class Streams {
+            public static int apply(List<Integer> xs) {
+                List<Integer> ys = xs.stream().map(value -> value + 1)
+                        .collect(Collectors.toList());
+                int value = ys.size();
+                return value;
+            }
+        }
+        """
+    )
+
+    assert not result.diagnostics.unhandled
+    streams = assert_module_executes(result.source)["Streams"]
+    assert streams.apply([3, 1, 2]) == 3
+
+
+def test_stream_source_parameter_does_not_hide_a_field() -> None:
+    result = translate_source_with_diagnostics(
+        """
+        import java.util.List;
+        import java.util.function.Predicate;
+        import java.util.stream.Collectors;
+
+        public class Scoped {
+            int count = 7;
+            static List<Integer> keep(List<Integer> xs, Predicate<Integer> test) {
+                return xs;
+            }
+            public int size(List<Integer> xs) {
+                List<Integer> result = Scoped.keep(xs, count -> count > 0).stream()
+                        .sorted().collect(Collectors.toList());
+                return count + result.size();
+            }
+        }
+        """
+    )
+
+    assert not result.diagnostics.unhandled
+    scoped = assert_module_executes(result.source)["Scoped"]
+    assert scoped().size([3, 1, 2]) == 10
+
+
+def test_rejected_sort_leaves_no_bindings_or_cast_comments() -> None:
+    from j2py.parse.java_ast import parse_source
+    from j2py.translate.diagnostics import TranslationContext, TranslationDiagnostics
+    from j2py.translate.stream import _translate_stream_pipeline
+
+    parsed = parse_source(
+        """
+        import java.util.List;
+        public class Streams {
+            public List<String> apply(List<Object> xs) {
+                return xs.stream().filter(x -> x instanceof String s)
+                        .map(x -> (String) x).sorted().limit(1).toList();
+            }
+        }
+        """
+    )
+    stream = next(
+        n for n in parsed.root.find_all("method_invocation") if n.text.endswith(".toList()")
+    )
+    ctx = TranslationContext(cfg=CFG, diagnostics=TranslationDiagnostics())
+    assert _translate_stream_pipeline(stream, ctx) is None
+    assert any("limit" in d.reason for d in ctx.diagnostics.unhandled)
+    assert not ctx.pending_expression_comments
+    assert not ctx.pattern_bindings
 
 
 def test_stream_distinct_before_map_falls_back_to_preserve_order() -> None:
@@ -2585,7 +3167,7 @@ def test_collector_helper_after_sorted_records_diagnostic() -> None:
 
             public Map<String, List<Item>> sortedGroups(List<Item> items) {
                 return items.stream()
-                        .sorted(Item::category)
+                        .sorted((first, second) -> 0)
                         .collect(Collectors.groupingBy(Item::category));
             }
         }

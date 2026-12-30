@@ -67,11 +67,14 @@ __all__ = [
     "_j2py_is_char",
     "_j2py_utf16_length",
     "_j2py_utf16_char",
+    "_j2py_utf16_compare",
+    "_j2py_index_of",
     "_j2py_utf16_point",
     "_j2py_utf16_slice",
     "_j2py_index",
     "_j2py_idiv",
     "_j2py_irem",
+    "_j2py_integer_compare",
     "_j2py_long_hash_code",
     "_j2py_monitor",
     "_j2py_null_varargs",
@@ -391,6 +394,45 @@ def _j2py_utf16_length(value: str, *, null_error: type[Exception] = AttributeErr
     return len(_utf16_bytes(value, null_error)) // 2
 
 
+def _j2py_utf16_compare(
+    left: str, right: str, *, null_error: type[Exception] = AttributeError
+) -> int:
+    """Compare Java strings by UTF-16 code units, including unpaired surrogates."""
+    a = _utf16_bytes(left, null_error)
+    b = _utf16_bytes(right, null_error)
+    for i in range(0, min(len(a), len(b)), 2):
+        difference = int.from_bytes(a[i : i + 2], "little") - int.from_bytes(b[i : i + 2], "little")
+        if difference:
+            return difference
+    return (len(a) - len(b)) // 2
+
+
+def _j2py_index_of(
+    value: str,
+    needle: str | int,
+    start: int | str = 0,
+    *,
+    null_error: type[Exception] = AttributeError,
+) -> int:
+    """Find a Java substring or code point at a UTF-16 unit boundary."""
+    if start is None:
+        raise null_error("cannot unbox null")
+    if isinstance(start, str):
+        start = ord(start)
+    data = _utf16_bytes(value, null_error)
+    if isinstance(needle, int):
+        if not 0 <= needle <= 0x10FFFF:
+            return -1
+        needle = chr(needle)
+    target = _utf16_bytes(needle, null_error)
+    offset = min(max(0, start) * 2, len(data))
+    position = data.find(target, offset)
+    while position >= 0 and position % 2:
+        # A byte match spanning two adjacent code units is not a Java match.
+        position = data.find(target, position + 1)
+    return position // 2
+
+
 def _j2py_utf16_slice(
     value: str, start: int, end: int | None = None, *, null_error: type[Exception] = AttributeError
 ) -> str:
@@ -532,6 +574,17 @@ def _j2py_irem(left: int, right: int) -> int:
     """Integer remainder has the dividend's sign, including for long values."""
     magnitude = abs(left) % abs(right)
     return -magnitude if left < 0 else magnitude
+
+
+def _j2py_integer_compare(
+    left: int | str, right: int | str, *, null_error: type[Exception] = AttributeError
+) -> int:
+    """Compare promoted integer arguments, unboxing only when a comparison runs."""
+    if left is None or right is None:
+        raise null_error("cannot unbox null")
+    a = ord(left) if isinstance(left, str) else left
+    b = ord(right) if isinstance(right, str) else right
+    return (a > b) - (a < b)
 
 
 def _j2py_long_hash_code(value: int) -> int:

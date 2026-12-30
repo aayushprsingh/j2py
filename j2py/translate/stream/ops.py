@@ -8,7 +8,10 @@ from dataclasses import dataclass, replace
 from typing import TypeAlias
 
 from j2py.parse.java_ast import JavaNode
-from j2py.translate.diagnostics import TranslationContext
+from j2py.translate.annotation_types import translate_type_annotation
+from j2py.translate.diagnostics import ImportSet, TranslationContext
+from j2py.translate.expr.access import _checked_read
+from j2py.translate.expr.facade import translate_expression
 from j2py.translate.expr.lambdas import (
     _lambda_body_expression,
     _lambda_parameters,
@@ -17,7 +20,8 @@ from j2py.translate.expr.lambdas import (
     translate_class_literal_reference,
 )
 from j2py.translate.java_types import FLOATING_MATH_METHODS
-from j2py.translate.node_utils import first_child_by_type
+from j2py.translate.name_resolution import has_local_type_before, scope_from_context
+from j2py.translate.node_utils import first_child_by_type, unwrap_parens
 from j2py.translate.rules.naming import translate_field_name, translate_method_name
 from j2py.translate.rules.types import translate_type
 
@@ -318,8 +322,198 @@ def _translate_sorted_intermediate(
             reason="sorted comparator after map requires mapped-value translation",
         )
         return None
-    sorted_key = _stream_map_expression(arg, state.item_name, ctx) if arg is not None else None
-    return replace(state, post_ops=[*state.post_ops, ("sorted", sorted_key)])
+    if arg is None:
+        return replace(state, post_ops=[*state.post_ops, ("sorted", None)])
+
+    captures = _stream_helper_captures(arg, ctx, (arg,)) if ctx.allow_local_helpers else None
+    comparator = (
+        _stream_comparator(unwrap_parens(arg), state, ctx) if captures is not None else None
+    )
+    if comparator is None or captures is None:
+        ctx.diagnostics.record(
+            arg, supported=False, reason="stream sorted comparator requires manual translation"
+        )
+        ctx.diagnostics.imports.need_todo_sentinel()
+        key = f"__j2py_todo__({arg.text!r})"
+    else:
+        left, right, element, comparison = comparator
+        taken = state.reserved | {
+            translate_field_name(name, snake_case=ctx.cfg.snake_case_fields)
+            for name in ctx.param_names | ctx.local_names
+        }
+        adapter = _unused_name("_j2py_cmp_to_key", taken)
+        ctx.diagnostics.imports.need_line(f"from functools import cmp_to_key as {adapter}")
+
+        # cmp_to_key needs an explicitly typed callable for type checkers to
+        # resolve arithmetic on its otherwise generic operands.
+        helper = _unused_name(f"_j2py_compare_{len(ctx.pending_local_helpers) + 1}", taken)
+        annotation = returns = ""
+        if ctx.cfg.emit_type_hints:
+            py_type = translate_type_annotation(element, ctx)
+            ctx.diagnostics.imports.need_type_annotation(py_type)
+            annotation = f": {py_type}"
+            returns = " -> int"
+        parameters, arguments = captures
+        compare = _unused_name("compare", taken) if parameters else helper
+        lines = [
+            f"        def {compare}({left}{annotation}, {right}{annotation}){returns}:",
+            f"            return {comparison}",
+        ]
+        if parameters:
+            # A comprehension variable exists only while its outer element
+            # is being processed. Bind it when creating the sort key.
+            key_type = ""
+            if ctx.cfg.emit_type_hints:
+                key_type = f" -> Callable[[{py_type}], Any]"
+                ctx.diagnostics.imports.need_line("from collections.abc import Callable")
+                ctx.diagnostics.imports.need_typing("Any")
+            lines = [
+                f"        def {helper}({parameters}){key_type}:",
+                *("    " + line for line in lines),
+                f"            return {adapter}({compare})",
+            ]
+            key = f"{helper}({arguments})"
+        else:
+            key = f"{adapter}({helper})"
+        ctx.pending_local_helpers.append(lines)
+    return replace(state, post_ops=[*state.post_ops, ("sorted", key)])
+
+
+def _jdk_comparator_owner(node: JavaNode, name: str, ctx: TranslationContext) -> bool:
+    """Distinguish a java.lang type from a bound receiver with the same spelling."""
+    if name in {"java.lang.Integer", "java.lang.String"}:
+        return True
+    if name not in {"Integer", "String"} or has_local_type_before(node, name):
+        return False
+    resolved = ctx.name_resolver.resolve_identifier(name, scope_from_context(ctx))
+    bindings = ctx.name_resolver.bindings
+    imported = bindings.imported_types.get(name)
+    return (
+        resolved.kind == "imported_type"
+        and name not in bindings.compilation_unit_types
+        and name not in bindings.file_type_paths
+        and bindings.java_type_imports.get(name, f"java.lang.{name}") == f"java.lang.{name}"
+        and (imported is None or imported.java_name == f"java.lang.{name}")
+    )
+
+
+def _stream_comparator(
+    arg: JavaNode, state: StreamPipelineState, ctx: TranslationContext
+) -> tuple[str, str, str, str] | None:
+    """Return two operand names, their Java type and the comparison expression."""
+    if arg.type == "method_reference":
+        target = arg.named_children[0].text
+        method = arg.children[-1].text
+        if not _jdk_comparator_owner(arg, target, ctx):
+            return None
+        if target in {"String", "java.lang.String"} and method == "compareTo":
+            comparison = _checked_read(arg, "_j2py_utf16_compare", ["a", "b"], ctx)
+        elif target in {"Integer", "java.lang.Integer"} and method == "compare":
+            comparison = _checked_read(arg, "_j2py_integer_compare", ["a", "b"], ctx)
+        else:
+            return None
+        return "a", "b", target, comparison
+
+    if arg.type != "lambda_expression" or len(state.loops) != 1:
+        return None
+    params_node = arg.child_by_field("parameters")
+    body = arg.child_by_field("body")
+    if params_node is None or body is None or body.type == "block":
+        return None
+    params = _lambda_parameters(params_node, ctx)
+    if len(params) != 2 or any(body.find_all("assignment_expression", "update_expression")):
+        return None
+
+    aliases: dict[str, str] = {}
+    for raw, name, _ in params:
+        stem = name if name.isidentifier() and not name.startswith("_j2py") else "item"
+        aliases[raw] = _unused_name(stem, state.reserved | frozenset(aliases.values()))
+    if len(aliases) != 2:
+        return None
+    left, right = aliases.values()
+    # Both Comparator<T> operands have the same type. An explicit
+    # Comparator<? super T> can select a different overloaded method.
+    element = _stream_parameter_type(arg, state.element_java_type)
+    if element is None:
+        return None
+    body = unwrap_parens(body)
+    # Unbounded shifts and Java's signed shift results can reverse the order.
+    # Defer these keys until the operator rules preserve both width and distance.
+    for binary in body.find_all("binary_expression"):
+        op = binary.child_by_field("operator")
+        if op and op.text in {"<<", ">>", ">>>"}:
+            return None
+    # General compareTo lowering uses Python order. Only lower a direct
+    # String comparison here, where the operand types are known.
+    for call in body.find_all("method_invocation"):
+        method_node = call.child_by_field("name")
+        if method_node is None:
+            return None
+        method = method_node.text
+        receiver = call.child_by_field("object")
+        if (
+            method == "compare"
+            and receiver is not None
+            and receiver.text.rsplit(".", 1)[-1] == "Integer"
+            and (
+                receiver.text in aliases or not _jdk_comparator_owner(receiver, receiver.text, ctx)
+            )
+        ):
+            return None
+        if method == "indexOf":
+            arguments = call.child_by_field("arguments")
+            if (
+                receiver is None
+                or receiver.text not in aliases
+                or element not in {"String", "java.lang.String"}
+                or not _jdk_comparator_owner(arg, element, ctx)
+                or arguments is None
+                or len(arguments.named_children) not in {1, 2}
+            ):
+                return None
+        if method == "compareTo":
+            arguments = call.child_by_field("arguments")
+            if (
+                call.node.id != body.node.id
+                or element not in {"String", "java.lang.String"}
+                or not _jdk_comparator_owner(arg, element, ctx)
+                or receiver is None
+                or arguments is None
+                or len(arguments.named_children) != 1
+            ):
+                return None
+            other = arguments.named_children[0]
+            if receiver.text not in aliases or other.text not in aliases:
+                return None
+            comparison = _checked_read(
+                body, "_j2py_utf16_compare", [aliases[receiver.text], aliases[other.text]], ctx
+            )
+            return left, right, element, comparison
+        if method in {"compareToIgnoreCase", "lastIndexOf"}:
+            return None
+
+    scope = replace(
+        ctx,
+        expression_aliases={**ctx.expression_aliases, **aliases},
+        local_names=ctx.local_names | set(aliases),
+        variable_types=ctx.variable_types.copy(),
+        variable_java_types=ctx.variable_java_types.copy(),
+        # A helper emitted at method scope cannot see comparator parameters.
+        # Keep generated code and its imports local until the body is accepted.
+        diagnostics=replace(ctx.diagnostics, imports=ImportSet()),
+        body_local_imports=set(),
+        pending_local_helpers=[],
+        hoisted_pre_stmts=[],
+    )
+    for raw in aliases:
+        scope.variable_java_types[raw] = element
+        scope.variable_types[raw] = translate_type(element, ctx.cfg)
+    comparison = translate_expression(body, scope)
+    if scope.hoisted_pre_stmts or scope.pending_local_helpers:
+        return None
+    ctx.diagnostics.imports.update(scope.diagnostics.imports)
+    ctx.body_local_imports.update(scope.body_local_imports)
+    return left, right, element, comparison
 
 
 def _record_unsupported_intermediate(
@@ -449,21 +643,29 @@ def _strip_terminal_stream_call(expression: str) -> str:
     return expression
 
 
-def _apply_stream_post_ops(
-    base: str,
-    post_ops: list[tuple[str, str | None]],
-    item_name: str,
-) -> str:
-    for operation, key in post_ops:
+def _apply_stream_post_ops(base: str, state: StreamPipelineState) -> str:
+    for index, (operation, key) in enumerate(state.post_ops):
         if operation == "sorted":
-            base = f"sorted({base}, key=lambda {item_name}: {key})" if key else f"sorted({base})"
+            if key is None:
+                base = f"sorted({base})"
+                continue
+            # sorted already materializes the sequence. Avoid emitting an
+            # identity comprehension around an unfiltered comparator input.
+            if (
+                index == 0
+                and len(state.loops) == 1
+                and not state.loops[0].filters
+                and not state.is_mapped
+            ):
+                base = state.loops[0].iterable
+            base = f"sorted({base}, key={key})"
         elif operation == "distinct":
             base = f"list(dict.fromkeys({base}))"
     return base
 
 
 def _stream_parameter_type(arg: JavaNode, inferred: str | None) -> str | None:
-    """A Function<? super T, ...> lambda may declare a supertype of the item."""
+    """A mapper or comparator may explicitly accept a supertype of the item."""
     if arg.type != "lambda_expression":
         return inferred
     params = arg.child_by_field("parameters")
