@@ -71,6 +71,13 @@ The format follows the repository commit types: `feat`, `fix`, `refactor`, `test
   larger expressions and ambiguous JDK names report a mapper gap. Generated
   runtime imports wrap at the validator's 88-column limit (#951).
 
+### Changed
+- `String.compareTo` now returns the first unequal UTF-16 unit difference
+  or the exact length difference for equal prefixes. This fixes the reversed
+  order of U+1F600 and U+E000 in Jackson version qualifiers. Typed map
+  lookups and string factories keep their Java null handling. A missing
+  enclosing instance in a comparison now produces a review diagnostic (#922).
+
 ## 0.11.0 - candidate
 
 ### Added

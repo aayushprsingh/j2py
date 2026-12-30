@@ -32,6 +32,7 @@ import struct
 import threading
 import weakref
 from collections.abc import Callable, Iterable, Iterator, MutableSet, Sequence
+from decimal import Decimal
 from typing import Any, ClassVar, Generic, NoReturn, Protocol, TypeGuard, TypeVar, cast
 
 _T_contra = TypeVar("_T_contra", contravariant=True)
@@ -67,6 +68,7 @@ __all__ = [
     "_j2py_is_char",
     "_j2py_utf16_length",
     "_j2py_utf16_char",
+    "_j2py_compare_to",
     "_j2py_utf16_compare",
     "_j2py_index_of",
     "_j2py_utf16_point",
@@ -74,10 +76,12 @@ __all__ = [
     "_j2py_index",
     "_j2py_idiv",
     "_j2py_irem",
+    "_j2py_int_text",
     "_j2py_integer_compare",
     "_j2py_long_hash_code",
     "_j2py_monitor",
     "_j2py_null_varargs",
+    "_j2py_to_string",
     "_j2py_string_from_value",
     "_j2py_string_join",
     "_j2py_string_value",
@@ -378,7 +382,7 @@ class EnumSet(MutableSet[Any]):
         return cls(enum_cls=enum_cls, initial=members[low : high + 1])
 
 
-def _utf16_bytes(value: str, null_error: type[Exception]) -> bytes:
+def _utf16_bytes(value: str | None, null_error: type[Exception]) -> bytes:
     if value is None:
         raise null_error("null string")
     return str(value).encode("utf-16-le", errors="surrogatepass")
@@ -395,7 +399,7 @@ def _j2py_utf16_length(value: str, *, null_error: type[Exception] = AttributeErr
 
 
 def _j2py_utf16_compare(
-    left: str, right: str, *, null_error: type[Exception] = AttributeError
+    left: str | None, right: str | None, *, null_error: type[Exception] = AttributeError
 ) -> int:
     """Compare Java strings by UTF-16 code units, including unpaired surrogates."""
     a = _utf16_bytes(left, null_error)
@@ -405,6 +409,36 @@ def _j2py_utf16_compare(
         if difference:
             return difference
     return (len(a) - len(b)) // 2
+
+
+def _j2py_compare_to(
+    left: Any,
+    right: Any,
+    *,
+    snake_case: bool = True,
+    null_error: type[Exception] = AttributeError,
+) -> int:
+    """Dispatch through an erased Comparable without losing String's exact difference."""
+    if left is None:
+        raise null_error("null Comparable receiver")
+    if type(left) is str:
+        if right is None:
+            raise null_error("null String argument")
+        if type(right) is not str:
+            raise TypeError("incompatible String comparison")
+        return _j2py_utf16_compare(left, right, null_error=null_error)
+    if type(left) in (int, bool, float, Decimal):
+        if right is None:
+            raise null_error("null Comparable argument")
+        if type(left) is not type(right):
+            raise TypeError("incompatible numeric comparison")
+        if type(left) is float:
+            if math.isnan(left) or math.isnan(right):
+                return int(math.isnan(left)) - int(math.isnan(right))
+            if left == right == 0.0:
+                return int(math.copysign(1, left) - math.copysign(1, right)) // 2
+        return int(left > right) - int(left < right)
+    return int(left.compare_to(right) if snake_case else left.compareTo(right))
 
 
 def _j2py_index_of(
@@ -576,6 +610,20 @@ def _j2py_irem(left: int, right: int) -> int:
     return -magnitude if left < 0 else magnitude
 
 
+def _j2py_int_text(
+    value: int | str | None, bits: int, spec: str, *, null_error: type[Exception] = AttributeError
+) -> str:
+    """Unbox an integral argument before a JDK string conversion."""
+    if value is None:
+        raise null_error("null integral argument")
+    number = ord(value) if isinstance(value, str) else value
+    if spec == "c":
+        return chr(number)
+    if spec == "d":
+        return str(number)
+    return format(number & ((1 << bits) - 1), spec)
+
+
 def _j2py_integer_compare(
     left: int | str, right: int | str, *, null_error: type[Exception] = AttributeError
 ) -> int:
@@ -641,6 +689,15 @@ def _j2py_string_from_value(value: Any, charset: Any | None = None) -> str:
     return str(value)
 
 
+def _j2py_to_string(value: object, *, null_error: type[Exception] = AttributeError) -> str:
+    """Evaluate an instance toString() call before the next comparison operand."""
+    if value is None:
+        raise null_error("null toString receiver")
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    return str(value)
+
+
 def _j2py_string_value(value: Any, *, array_as_object: bool = False) -> str:
     """Convert a Java value without mistaking an array passed as Object for char[]."""
     if array_as_object and value is not None:
@@ -652,17 +709,30 @@ def _j2py_string_value(value: Any, *, array_as_object: bool = False) -> str:
     return "null" if value is None else str(value)
 
 
-def _j2py_string_join(delimiter: str, elements: Any) -> str:
-    """Return Java ``String.join(delimiter, elements)`` for iterable or single strings."""
+def _j2py_format_first(values: Sequence[str | None] | None) -> str:
+    """A literal %s consumes the first vararg. A null array supplies a null value."""
+    if values is None:
+        return "null"
+    if not values:
+        raise ValueError("missing argument for %s")
+    return _j2py_string_value(values[0])
+
+
+def _j2py_string_join(
+    delimiter: str | None, elements: Any, *, null_error: type[Exception] = AttributeError
+) -> str:
+    """Join Java character sequences, spelling each null element as "null"."""
+    if delimiter is None or elements is None:
+        raise null_error("null String.join delimiter or elements")
     if isinstance(elements, str):
-        return delimiter.join([elements])
+        return elements
     if (
         isinstance(elements, (list, tuple))
         and len(elements) == 1
         and isinstance(elements[0], (list, tuple))
     ):
         elements = elements[0]
-    return delimiter.join(elements)
+    return str(delimiter).join("null" if item is None else str(item) for item in elements)
 
 
 def _j2py_marker(target: Any, name: str, **metadata: Any) -> Any:

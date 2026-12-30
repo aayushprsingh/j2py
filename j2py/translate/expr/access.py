@@ -44,8 +44,45 @@ _JDK_INTEGRAL_STATIC_FIELD_VALUES = {
 }
 
 
-def _translate_identifier(raw_name: str, ctx: TranslationContext) -> str:
+def _is_compare_to_operand(node: JavaNode) -> bool:
+    """Keep the null or capture check inside the branch that reads this operand."""
+    parent = node.node.parent
+    while parent is not None:
+        if parent.type == "method_invocation":
+            name = JavaNode(parent, node.source).child_by_field("name")
+            if name is not None and name.text == "compareTo":
+                return True
+        elif parent.type not in {
+            "argument_list",
+            "array_access",
+            "field_access",
+            "binary_expression",
+            "cast_expression",
+            "parenthesized_expression",
+            "ternary_expression",
+        }:
+            break
+        parent = parent.parent
+    return False
+
+
+def _translate_identifier(node: JavaNode, ctx: TranslationContext) -> str:
+    raw_name = node.text
     resolved = ctx.name_resolver.resolve_identifier(raw_name, scope_from_context(ctx))
+    if (
+        resolved.kind == "field"
+        and not ctx.outer_self_alias
+        and ctx.containing_class_name
+        and _is_compare_to_operand(node)
+    ):
+        field = ctx.name_resolver.bindings.lexical_field(ctx.containing_class_name, raw_name)
+        if field:
+            _, _, needs_outer = field
+            if needs_outer:
+                ctx.diagnostics.record(
+                    node, supported=False, reason="compareTo needs an uncaptured outer instance"
+                )
+                return f"__j2py_todo__({raw_name!r})"
     if resolved.import_line:
         request_type_import(resolved.import_line, resolved.kind, ctx)
     if resolved.kind == "unknown" and ctx.wildcard_static_imports:
@@ -141,12 +178,27 @@ def implicit_exception_type(node: JavaNode, name: str, ctx: TranslationContext) 
     return JDK_EXCEPTION_MAP[qualified]
 
 
+def _runtime_helper_name(helper: str, ctx: TranslationContext) -> str:
+    """Import a helper under a name that Java arguments and locals cannot hide."""
+    bound = {
+        translate_field_name(name, snake_case=ctx.cfg.snake_case_fields)
+        for name in ctx.param_names | ctx.local_names
+    }
+    bound.update(ctx.expression_aliases.values())
+    alias = helper
+    while alias in bound:
+        alias += "_"
+    suffix = f" as {alias}" if alias != helper else ""
+    ctx.diagnostics.imports.need_line(f"from j2py_runtime import {helper}{suffix}")
+    return alias
+
+
 def _checked_read(node: JavaNode, helper: str, args: list[str], ctx: TranslationContext) -> str:
-    ctx.diagnostics.imports.need_line(f"from j2py_runtime import {helper}")
+    alias = _runtime_helper_name(helper, ctx)
     mapped = implicit_exception_type(node, "NullPointerException", ctx)
     if mapped != "AttributeError":
         args = [*args, f"null_error={mapped}"]
-    return f"{helper}({', '.join(args)})"
+    return f"{alias}({', '.join(args)})"
 
 
 def _unbox_argument(
@@ -449,6 +501,9 @@ def _translate_cast_expression(node: JavaNode, ctx: TranslationContext) -> str:
 def _runtime_safe_cast_target(type_node: JavaNode, py_type: str, ctx: TranslationContext) -> str:
     if "[" not in py_type:
         return py_type
+    if py_type.startswith("object["):
+        # A generic interface such as Comparable<T> can erase to the unsubscriptable object.
+        return "object"
     scope = NameScope(
         containing_class_name=ctx.containing_class_name,
         nested_class_names=ctx.nested_class_names,

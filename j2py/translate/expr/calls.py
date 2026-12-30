@@ -254,7 +254,14 @@ def _translate_static_or_platform_method_invocation(
         )
         return f"list({enum_owner})"
 
+    # A declared method takes precedence over a known import. For an
+    # unresolved wildcard, keep the existing call-site review diagnostic.
+    local_method = (
+        not parts.receiver_nodes and resolve_unqualified_member(parts.method_name, ctx) is not None
+    )
     if not parts.receiver_nodes and parts.method_name in ctx.static_method_imports:
+        if local_method:
+            return None
         static_call = translate_static_imported_method(
             node,
             imported_name=ctx.static_method_imports[parts.method_name],
@@ -271,6 +278,8 @@ def _translate_static_or_platform_method_invocation(
             binding = wildcard_static_import_binding(owner, parts.method_name, ctx, kind="method")
             if binding is None:
                 continue
+            if local_method:
+                return None
             static_call = translate_static_imported_method(
                 node,
                 imported_name=f"{binding.owner}.{binding.member}",
@@ -284,6 +293,8 @@ def _translate_static_or_platform_method_invocation(
     if not parts.receiver_nodes:
         owner_path = ctx.name_resolver.bindings.wildcard_static_method_owners.get(parts.method_name)
         if owner_path is not None:
+            if local_method:
+                return None
             py_method = translate_method_name(
                 parts.method_name, snake_case=ctx.cfg.snake_case_methods
             )

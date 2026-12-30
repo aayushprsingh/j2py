@@ -35,6 +35,7 @@ from tests.translate.skeleton.helpers import (
         ("StreamSorted", 1.0),
         ("QualifiedException", 1.0),
         ("Utf16Overload", 1.0),
+        ("StringCompare", 1.0),
         ("JavadocConversion", 1.0),
         ("OuterThisCapture", 1.0),
         ("PatternMatchSwitch", 1.0),
@@ -70,6 +71,12 @@ def test_stream_to_map_validates_with_the_cli_defaults() -> None:
 
 def test_utf16_overload_validates_with_the_cli_defaults() -> None:
     path = FIXTURES / "python/Utf16Overload.py"
+    validation = validate_source(path.read_text(), path)
+    assert validation.ok, validation.ruff_errors + validation.mypy_errors
+
+
+def test_string_compare_validates_with_the_cli_defaults() -> None:
+    path = FIXTURES / "python/StringCompare.py"
     validation = validate_source(path.read_text(), path)
     assert validation.ok, validation.ruff_errors + validation.mypy_errors
 

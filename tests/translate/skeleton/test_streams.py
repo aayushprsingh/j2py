@@ -3510,6 +3510,55 @@ def test_stream_conditional_filter_preserves_integer_width(element: str, maximum
     assert run([0, maximum], False) == []
 
 
+@pytest.mark.parametrize(
+    ("pipeline", "expected"),
+    [
+        (
+            ".sorted((a, b) -> toHexString(a).length() - toHexString(b).length())"
+            ".collect(Collectors.toList())",
+            [16, 1],
+        ),
+        (
+            ".collect(Collectors.toMap(k -> k, v -> toHexString(v + 0L)))",
+            {16: "local", 1: "local"},
+        ),
+    ],
+)
+def test_local_string_factory_shadows_a_static_import_in_streams(
+    pipeline: str, expected: object
+) -> None:
+    result = translate_source_with_diagnostics(
+        f"""
+        import static java.lang.Long.toHexString;
+        import java.util.List;
+        import java.util.stream.Collectors;
+        class Factories {{
+            static String toHexString(long x) {{ return "local"; }}
+            static Object apply(List<Long> xs) {{ return xs.stream(){pipeline}; }}
+        }}
+        """
+    )
+    cls = assert_module_executes(result.source)["Factories"]
+    assert cls.apply([16, 1]) == expected
+
+
+def test_stream_text_conversion_does_not_call_an_integer_parameter() -> None:
+    result = translate_source_with_diagnostics(
+        """
+        import java.util.List;
+        import java.util.Map;
+        import java.util.stream.Collectors;
+        class Factories {
+            static Map<Integer,String> apply(List<Integer> xs, int _j2py_int_text) {
+                return xs.stream().collect(Collectors.toMap(k -> k, Integer::toHexString));
+            }
+        }
+        """
+    )
+    cls = assert_module_executes(result.source)["Factories"]
+    assert cls.apply([-1], 0) == {-1: "ffffffff"}
+
+
 def test_stream_filters_keep_simple_predicates_readable() -> None:
     source, coverage = translate_source(
         """
