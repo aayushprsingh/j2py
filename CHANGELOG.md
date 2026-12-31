@@ -53,6 +53,13 @@ The format follows the repository commit types: `feat`, `fix`, `refactor`, `test
   comprehensions and collector helpers. Conditional predicates also produce
   valid Python when used alone. Arithmetic in filters keeps the Java integer
   width when the stream element type is known (#953).
+- Directory translation records the generated runtime digest. Incremental
+  translation and watch can now upgrade an unchanged `j2py_runtime.py` while
+  protecting edited helpers and classes across the whole batch. Changes to
+  built-in translation rules also schedule regeneration when two builds
+  report the same version. Watch picks up edits saved during translation.
+  Conflicting report destinations and contradictory saved checks block a
+  write before any file changes (#934).
 - Stream steps after a `map` now use the mapped value. Before,
   `.map(x -> x + 1).map(y -> y * 2)` silently dropped the first step, and a
   following `filter` could regroup the expression. Each mapped value is now
