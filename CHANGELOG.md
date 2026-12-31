@@ -24,6 +24,9 @@ The format follows the repository commit types: `feat`, `fix`, `refactor`, `test
   provider or writing files. Exit 1 flags changes and gaps for review (#932).
 
 ### Fixed
+- `j2py translate --json` keeps directory results readable when verification
+  fails. Diagnostics stay in the JSON and the command still exits 1, including
+  on unchanged incremental runs (#913).
 - A cached mypy error can no longer turn into a pass when it names an old
   temporary directory. j2py rechecks those files without the cache and reports
   incomplete validation if it cannot account for a checker failure. Incremental
