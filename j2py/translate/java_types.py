@@ -156,6 +156,10 @@ def _method_invocation_java_return_type(node: JavaNode, ctx: TranslationContext)
         return None
     method_name = name.text
     receiver = node.child_by_field("object")
+    if method_name == "hashCode":
+        arity = sum(not is_comment(arg) for arg in arguments.named_children)
+        if arity == 0 or (arity == 1 and is_objects_hash_call(node, ctx)):
+            return "int"
     if ctx.expression_aliases and method_name in FLOATING_MATH_METHODS:
         # The mapper can compare the result with a long or use it in signed arithmetic.
         if receiver is None:
@@ -202,6 +206,72 @@ def _method_invocation_java_return_type(node: JavaNode, ctx: TranslationContext)
         if shape.category == "map" and len(shape.type_args) == 2:
             return shape.type_args[1].raw.removeprefix("? extends ")
     return None
+
+
+def declares_hash_code(
+    owner: str | None, arity: int, ctx: TranslationContext, *, start_at_super: bool = False
+) -> bool | None:
+    """Find a project method, distinguishing an unknown base from Object's identity hash."""
+    bindings = ctx.name_resolver.bindings
+    seen: set[str] = set()
+    while owner and owner not in seen:
+        seen.add(owner)
+        symbol = bindings.declared_classes.get(owner.partition("<")[0])
+        if symbol is None:
+            return False if owner in {"Object", "java.lang.Object"} else None
+        if not start_at_super and any(
+            m.name == "hashCode" and len(m.param_types) == arity for m in symbol.methods
+        ):
+            return True
+        start_at_super = False
+        if not symbol.superclass:
+            return False
+        owner = reference_type_name(symbol.superclass.partition("<")[0], ctx, scope=owner)
+    return None
+
+
+def has_value_binding(receiver: JavaNode, ctx: TranslationContext) -> bool:
+    """Check whether a value shadows the type or package at the start of a receiver."""
+    root = receiver.text.partition(".")[0]
+    return (
+        root in ctx.local_names
+        or root in ctx.param_names
+        or root in ctx.expression_aliases
+        or root in ctx.static_field_aliases
+        or java_type_of_value(receiver, ctx) is not None
+        or ctx.name_resolver.bindings.lexical_field(ctx.containing_class_name or "", root)
+        is not None
+    )
+
+
+def is_objects_hash_call(node: JavaNode, ctx: TranslationContext) -> bool:
+    """Resolve the owner of a single-argument hashCode call before Python naming."""
+    receiver = node.child_by_field("object")
+    if receiver is None:
+        from j2py.translate.member_resolution import resolve_unqualified_member
+
+        # A local or inherited varargs method may accept a single value.
+        if resolve_unqualified_member("hashCode", ctx) is not None:
+            return False
+        if declares_hash_code(ctx.containing_class_name, 1, ctx) is not False:
+            return False
+        imported = ctx.static_method_imports.get("hashCode")
+        if imported:
+            return imported == "java.util.Objects.hashCode"
+        return "java.util.Objects" in ctx.wildcard_static_imports.values()
+    if receiver.text not in {"Objects", "java.util.Objects"}:
+        return False
+    bindings = ctx.name_resolver.bindings
+    if has_value_binding(receiver, ctx):
+        return False
+    if receiver.text == "java.util.Objects":
+        return True
+    owner = reference_type_name("Objects", ctx)
+    return owner == "java.util.Objects" or (
+        owner == "Objects"
+        and owner not in bindings.compilation_unit_types
+        and "java.util" in bindings.wildcard_packages
+    )
 
 
 def method_invocation_java_type(node: JavaNode) -> str | None:
@@ -316,6 +386,10 @@ def reference_type_name(
     if name in bindings.java_type_imports:
         return bindings.java_type_imports[name]
     if "java.util" in bindings.wildcard_packages and name in {
+        "List",
+        "ArrayList",
+        "LinkedList",
+        "Vector",
         "Map",
         "HashMap",
         "LinkedHashMap",

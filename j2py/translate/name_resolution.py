@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Literal
 
 from j2py.config.default import EXCEPTION_MAP
-from j2py.translate.node_utils import type_parameter_names
+from j2py.translate.node_utils import is_get_class_call, type_parameter_names, unwrap_parens
 from j2py.translate.rules.imports import implicit_java_lang_type_policy, java_import_policy
 from j2py.translate.rules.imports import (
     python_binding_from_import_map as _python_binding_from_import_map,
@@ -87,6 +87,7 @@ class FileNameBindings:
     java_type_imports: dict[str, str] = field(default_factory=dict)
     wildcard_packages: frozenset[str] = frozenset()
     compilation_unit_types: set[str] = field(default_factory=set)
+    compared_class_literals: frozenset[str] = frozenset()
     file_type_paths: dict[str, str] = field(default_factory=dict)
     concrete_type_paths: dict[str, str] = field(default_factory=dict)
     declared_classes: dict[str, ClassSymbol] = field(default_factory=dict)
@@ -218,7 +219,14 @@ class NameResolver:
                 reason="local shadows type-like bindings",
             )
 
-        if raw_name in scope.class_field_types:
+        # An anonymous class can share the enclosing type's symbol table.
+        # Keep its captured fields on the explicit outer receiver below.
+        if raw_name in scope.class_field_types or (
+            scope.in_method
+            and not scope.outer_self_alias
+            and scope.containing_class_name
+            and self.bindings.lexical_field(scope.containing_class_name, raw_name)
+        ):
             return ResolvedName(
                 raw_name=raw_name,
                 python_name=self._field_python_name(raw_name, py_name, scope),
@@ -401,7 +409,9 @@ def build_file_name_bindings(
 ) -> FileNameBindings:
     compilation_unit_types = {translate_class_name(cls.name) for cls in symbols.classes}
     file_type_paths, declared_classes = _file_type_index(symbols)
-    concrete_type_paths, type_parameters, interface_names = _file_declaration_index(parsed.root)
+    concrete_type_paths, type_parameters, interface_names, literals = _file_declaration_index(
+        parsed.root
+    )
     java_type_imports: dict[str, str] = {}
     return FileNameBindings(
         package_name=symbols.package,
@@ -417,6 +427,7 @@ def build_file_name_bindings(
         compilation_unit_types=compilation_unit_types,
         file_type_paths=file_type_paths,
         concrete_type_paths=concrete_type_paths,
+        compared_class_literals=literals,
         type_parameters=type_parameters,
         interface_names=interface_names,
         declared_classes=declared_classes,
@@ -471,8 +482,13 @@ def _wildcard_static_method_owners(
 
 def _file_declaration_index(
     root: JavaNode,
-) -> tuple[dict[str, str], dict[tuple[str, str], set[str]], dict[str, tuple[str, ...]]]:
-    """Index concrete paths, type parameters and direct interface names.
+) -> tuple[
+    dict[str, str],
+    dict[tuple[str, str], set[str]],
+    dict[str, tuple[str, ...]],
+    frozenset[str],
+]:
+    """Index concrete paths, type parameters, direct interfaces and class literals.
 
     Classes, enums and records become ordinary Python classes, so ``isinstance`` agrees with
     Java. Interfaces and annotation types do not: they become protocols or decorators and
@@ -482,11 +498,23 @@ def _file_declaration_index(
     paths_by_name: dict[str, set[str | None]] = {}
     type_parameters: dict[tuple[str, str], set[str]] = {}
     interface_names: dict[str, tuple[str, ...]] = {}
+    literals: set[str] = set()
 
     def walk(node: JavaNode, prefix: str | None) -> None:
         for child in node.named_children:
             name_node = child.child_by_field("name")
-            if child.type in {"super_interfaces", "extends_interfaces"} and prefix:
+            if child.type == "binary_expression":
+                operands = [unwrap_parens(c) for c in child.named_children]
+                if any(c.type == "class_literal" for c in operands) and any(
+                    is_get_class_call(c) for c in operands
+                ):
+                    literals.update(
+                        c.named_children[0].text
+                        for c in operands
+                        if c.type == "class_literal" and c.named_children
+                    )
+                walk(child, prefix)
+            elif child.type in {"super_interfaces", "extends_interfaces"} and prefix:
                 # Marker<Base> inherits Marker alone. The dependency graph also
                 # tracks Base, but its nested types are not visible through Marker.
                 interface_names[prefix] = tuple(
@@ -520,7 +548,7 @@ def _file_declaration_index(
             result.pop(name, None)
         else:
             result[name] = only
-    return result, type_parameters, interface_names
+    return result, type_parameters, interface_names, frozenset(literals)
 
 
 def _file_type_index(symbols: FileSymbols) -> tuple[dict[str, str], dict[str, ClassSymbol]]:

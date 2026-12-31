@@ -290,6 +290,7 @@ See [docs/decisions/](decisions/) for full ADR context.
 | JDK lowering vs platform boundary stubs | [ADR 0020](decisions/0020-jdk-lowering-vs-platform-boundary-stubs.md) |
 | Java arithmetic, arrays and UTF-16 reads | [ADR 0028](decisions/0028-java-boundary-operations.md), [ADR 0030](decisions/0030-null-receivers-on-reads.md) |
 | Stream mapper evaluation and duplicate keys | [ADR 0031](decisions/0031-two-argument-to-map.md) |
+| Java string hashes and exact class comparisons | [ADR 0035](decisions/0035-java-hashes-and-runtime-classes.md) |
 | Sibling type refs as body-local imports | [ADR 0021](decisions/0021-sibling-type-refs-as-body-local-imports.md) |
 | Spring extension boundary | [ADR 0024](decisions/0024-spring-extension-boundary.md), [SPRING_DESIGN.md](SPRING_DESIGN.md) |
 | Framework plugin architecture (Tier 4) | [ADR 0022](decisions/0022-framework-plugin-architecture.md), [FRAMEWORK_PLUGINS.md](FRAMEWORK_PLUGINS.md) |

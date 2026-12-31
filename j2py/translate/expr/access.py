@@ -13,11 +13,14 @@ from j2py.translate.comments import is_comment
 from j2py.translate.diagnostics import PatternBinding, TranslationContext
 from j2py.translate.expr.facade import _ordered_expressions, _save_before, translate_expression
 from j2py.translate.java_types import (
+    has_value_binding,
+    is_type_parameter,
     java_expression_type,
     java_integral_width,
     java_type_of_value,
     java_type_simple_name,
     java_type_strip_one_array_dimension,
+    reference_type_name,
 )
 from j2py.translate.member_resolution import (
     static_import_field_fallback,
@@ -44,13 +47,13 @@ _JDK_INTEGRAL_STATIC_FIELD_VALUES = {
 }
 
 
-def _is_compare_to_operand(node: JavaNode) -> bool:
+def _is_value_operand(node: JavaNode) -> bool:
     """Keep the null or capture check inside the branch that reads this operand."""
     parent = node.node.parent
     while parent is not None:
         if parent.type == "method_invocation":
             name = JavaNode(parent, node.source).child_by_field("name")
-            if name is not None and name.text == "compareTo":
+            if name is not None and name.text in {"compareTo", "getClass", "hashCode"}:
                 return True
         elif parent.type not in {
             "argument_list",
@@ -73,14 +76,14 @@ def _translate_identifier(node: JavaNode, ctx: TranslationContext) -> str:
         resolved.kind == "field"
         and not ctx.outer_self_alias
         and ctx.containing_class_name
-        and _is_compare_to_operand(node)
+        and _is_value_operand(node)
     ):
         field = ctx.name_resolver.bindings.lexical_field(ctx.containing_class_name, raw_name)
         if field:
             _, _, needs_outer = field
             if needs_outer:
                 ctx.diagnostics.record(
-                    node, supported=False, reason="compareTo needs an uncaptured outer instance"
+                    node, supported=False, reason="value read needs an uncaptured outer instance"
                 )
                 return f"__j2py_todo__({raw_name!r})"
     if resolved.import_line:
@@ -104,6 +107,55 @@ def request_type_import(import_line: str, kind: str, ctx: TranslationContext) ->
         ctx.body_local_imports.add(import_line)
     else:
         ctx.diagnostics.imports.need_line(import_line)
+
+
+def runtime_class_name(
+    node: JavaNode, class_name: str, ctx: TranslationContext, *, constructor: bool = False
+) -> str | None:
+    """Bind the Python type used in a constructor or an isinstance check.
+
+    Keep ADR 0021's sibling constructor imports. A class literal removed
+    by a getClass comparison must also retain its project binding wherever
+    the type is still used. A project String is distinct from java.lang.String.
+    """
+    py_name = translate_class_name(class_name)
+    bindings = ctx.name_resolver.bindings
+    if "." in class_name or py_name in bindings.compilation_unit_types:
+        return py_name
+    needs_binding = class_name in bindings.compared_class_literals or (
+        class_name == "String" and reference_type_name(class_name, ctx) != "java.lang.String"
+    )
+    if needs_binding:
+        owner = reference_type_name(class_name, ctx)
+        if owner and owner in bindings.concrete_type_paths:
+            return bindings.concrete_type_paths[owner]
+        explicit = bindings.java_type_imports.get(class_name)
+        if explicit:
+            binding = bindings.imported_types.get(class_name)
+            if binding is None:
+                return py_name  # Suppressed import, e.g. a supplied adapter.
+            if binding.source != "explicit_import":
+                return binding.python_name
+            if explicit.startswith(("java.", "javax.", "jdk.")):
+                ctx.diagnostics.record(
+                    node, supported=False, reason="runtime type needs a Java adapter"
+                )
+                return None
+            if binding.import_line:
+                try:
+                    ast.parse(binding.import_line)
+                except SyntaxError:
+                    ctx.diagnostics.record(
+                        node, supported=False, reason="runtime type needs import_map"
+                    )
+                    return None
+                request_type_import(binding.import_line, "imported_type", ctx)
+            return binding.python_name
+    if constructor or needs_binding:
+        resolved = ctx.name_resolver.resolve_identifier(class_name, scope_from_context(ctx))
+        if resolved.import_line and resolved.kind == "package_type":
+            request_type_import(resolved.import_line, resolved.kind, ctx)
+    return py_name
 
 
 def _translate_field_access(node: JavaNode, ctx: TranslationContext) -> str:
@@ -394,6 +446,14 @@ def _translate_static_field_access(node: JavaNode, ctx: TranslationContext) -> s
         return None
     receiver = _receiver_simple_name(children[0].text)
     field = children[-1].text
+    if (
+        field in {"TRUE", "FALSE"}
+        and _is_value_operand(node)
+        and not has_value_binding(children[0], ctx)
+        and reference_type_name(children[0].text, ctx) == "java.lang.Boolean"
+        and not is_type_parameter(children[0], children[0].text)
+    ):
+        return "True" if field == "TRUE" else "False"
     jdk_integral_constant = _jdk_integral_static_field_value(receiver, field)
     if jdk_integral_constant is not None:
         return jdk_integral_constant
@@ -568,6 +628,12 @@ def _runtime_type_expression(type_node: JavaNode, ctx: TranslationContext) -> st
     while raw_type.endswith("[]"):
         raw_type = raw_type[:-2]
 
+    if raw_type in {"String", "java.lang.String"}:
+        owner = reference_type_name(raw_type, ctx)
+        if owner == "java.lang.String":
+            string_type = ctx.cfg.type_map.get(raw_type) or ctx.cfg.type_map.get("String", "str")
+            return string_type.split("[", 1)[0]
+        return runtime_class_name(type_node, raw_type, ctx)
     mapped = ctx.cfg.collection_map.get(raw_type) or ctx.cfg.type_map.get(raw_type)
     if mapped is not None:
         return mapped.split("[", 1)[0]
@@ -579,4 +645,4 @@ def _runtime_type_expression(type_node: JavaNode, ctx: TranslationContext) -> st
         return "bool"
     if not raw_type:
         return None
-    return translate_class_name(raw_type)
+    return runtime_class_name(type_node, raw_type, ctx)

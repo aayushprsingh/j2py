@@ -15,13 +15,14 @@ from j2py.translate.expr.access import (
     _checked_read,
     _unbox_argument,
     implicit_exception_type,
-    request_type_import,
+    runtime_class_name,
 )
 from j2py.translate.expr.facade import _ordered_expressions, translate_expression
 from j2py.translate.expr.types import infer_expression_py_type
 from j2py.translate.java_types import (
     java_expression_type,
     java_type_simple_name,
+    reference_type_name,
     resolved_reference_type,
 )
 from j2py.translate.node_utils import first_child_by_type, reindent_helper_lines, unwrap_parens
@@ -80,34 +81,6 @@ class _AnonymousMethodContextSnapshot:
     map_like_receiver_names: set[str]
 
 
-def _request_constructor_import(class_name: str, ctx: TranslationContext) -> None:
-    """Request a function-local import for same-package sibling constructor types.
-
-    Only acts on cross-file ``"package_type"`` references so that
-    ``new SiblingClass(...)`` inside a method body uses a function-local import,
-    breaking base↔derived circular import cycles (issue #325).  Types declared in
-    the same compilation unit (same Python module) need no import and are skipped.
-    Qualified names (``Outer.Inner``) are also skipped — they are inner-class
-    references that the object-creation caller already handles without an import.
-    Explicitly-imported types were never auto-imported via the object-creation path;
-    this function preserves that existing behaviour.
-    """
-    # Qualified names (inner-class constructors like ``new Outer.Inner()``) cannot
-    # produce valid Python import statements and need no sibling import anyway.
-    if "." in class_name:
-        return
-    from j2py.translate.name_resolution import scope_from_context
-    from j2py.translate.rules.naming import translate_class_name
-
-    py_name = translate_class_name(class_name)
-    # Same-compilation-unit types (other classes in this file) need no import.
-    if py_name in ctx.name_resolver.bindings.compilation_unit_types:
-        return
-    resolved = ctx.name_resolver.resolve_identifier(class_name, scope_from_context(ctx))
-    if resolved.import_line and resolved.kind == "package_type":
-        request_type_import(resolved.import_line, resolved.kind, ctx)
-
-
 def _translate_object_creation(node: JavaNode, ctx: TranslationContext) -> str:
     type_node = node.child_by_field("type")
     arg_nodes = _constructor_arg_nodes(first_child_by_type(node, "argument_list"))
@@ -131,7 +104,6 @@ def _translate_regular_object_creation(
 ) -> str:
     args = ", ".join(arguments)
     py_base_type = translate_class_name(base_type)
-    _request_constructor_import(base_type, ctx)
     local_inner = _translate_local_inner_constructor(node, py_base_type, args, ctx)
     if local_inner is not None:
         return local_inner
@@ -139,13 +111,20 @@ def _translate_regular_object_creation(
     if nested is not None:
         return nested
 
+    runtime_type = runtime_class_name(node, base_type, ctx, constructor=True)
+    if runtime_type is None:
+        return f"__j2py_todo__({node.text!r})"
+
     # Bare java.lang.Object → Python object(). This is the canonical dedicated-lock
     # idiom (`private final Object lock = new Object();`); `Object` has no Python
     # name, so the fallback would emit an undefined `Object()` and raise NameError.
     if base_type in {"Object", "java.lang.Object"} and not args:
         return "object()"
 
-    if base_type in {"String", "java.lang.String"}:
+    if (
+        base_type in {"String", "java.lang.String"}
+        and reference_type_name(base_type, ctx) == "java.lang.String"
+    ):
         return _translate_string_constructor(arg_nodes, arguments, ctx)
 
     if base_type in {"StringBuilder", "java.lang.StringBuilder"}:
@@ -180,7 +159,7 @@ def _translate_regular_object_creation(
     if collection_constructor is not None:
         return collection_constructor
 
-    return f"{py_base_type}({args})"
+    return f"{runtime_type}({args})"
 
 
 def _translate_local_inner_constructor(
