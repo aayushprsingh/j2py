@@ -72,11 +72,37 @@ def _output_paths(
     return outputs
 
 
-def _print_comparison(summary: dict[str, Any]) -> None:
+def comparison_sources(source: Path, retained: list[Path]) -> list[Path]:
+    """Keep exports below the source root out of both comparison inventories."""
+    if not source.is_dir():
+        return [source]
+    if not retained:
+        return sorted(source.rglob("*.java"))
+    root = source.resolve()
+    excluded = {
+        source / path.relative_to(root)
+        for folder in retained
+        if (path := folder.resolve()).is_relative_to(root) and path != root
+    }
+    files: list[Path] = []
+    for current, folders, names in os.walk(source):
+        directory = Path(current)
+        folders[:] = [name for name in folders if directory / name not in excluded]
+        files.extend(directory / name for name in names if name.endswith(".java"))
+    return sorted(files)
+
+
+def print_comparison(summary: dict[str, Any], *, details: bool = False) -> None:
     """Show each changed Java expectation beside the state of both translations."""
     from j2py.equivalence.methods import show_counts, show_inputs, show_side
 
     comparison = summary["comparison"]
+    for error in comparison.get("file_errors", []):
+        console.print(
+            f"Blocked {error['side']}: {escape(error['file'])} ({escape(error['reason'])})",
+            emoji=False,
+            soft_wrap=True,
+        )
     table = Table(title="Retained evidence comparison")
     for column in ("Method", "Comparison", "Before", "After", "Inputs", "Evidence", "Reason"):
         table.add_column(column, overflow="fold")
@@ -91,6 +117,9 @@ def _print_comparison(summary: dict[str, Any]) -> None:
         )
     console.print(table)
     for row in comparison["methods"]:
+        if details:
+            signature = escape(row["signature"] or row["method"])
+            console.print(f"[bold]{signature}[/bold] {show_counts(row)}")
         for change in row["changes"][:_SHOWN_CHANGES]:
             points = f" ({change['count']} inputs)" if change["count"] > 1 else ""
             console.print(
@@ -103,6 +132,16 @@ def _print_comparison(summary: dict[str, Any]) -> None:
                 emoji=False,
                 soft_wrap=True,
             )
+            if details:
+                for side in ("before", "after"):
+                    origins = change[side]["origins"]
+                    if origins:
+                        shown = " / ".join(origins[0])
+                        if len(origins) > 1:
+                            shown += f" (+{len(origins) - 1} more in --json)"
+                        console.print(
+                            f"  Origin {side}: {escape(shown)}", emoji=False, soft_wrap=True
+                        )
         if len(row["changes"]) > _SHOWN_CHANGES:
             console.print(
                 f"  {len(row['changes']) - _SHOWN_CHANGES} more input differences for "
@@ -115,10 +154,13 @@ def _print_comparison(summary: dict[str, Any]) -> None:
                 f"  Comparison policy changed for {escape(row['method'])}: "
                 f"{', '.join(row['policy']['reasons'])}"
             )
-        if row["changes"]:
+        if row["changes"] or details:
             for side, folder in (("before", "baseline"), ("after", "evidence")):
-                if row[side] and row[side]["bundle"]:
+                if row[side] and row[side].get("runner"):
                     replay = Path(comparison[folder]) / row[side]["bundle"] / "replay.py"
+                    if details:
+                        identity = escape(row[side]["implementation"][:12])
+                        console.print(f"  Implementation {side}: {identity}")
                     console.print(
                         f"  Test {side}: pytest {escape(str(replay))}", emoji=False, soft_wrap=True
                     )
@@ -228,14 +270,14 @@ def verify(
         if cases_dir is not None and not cases_dir.is_dir():
             raise ValueError(f"--cases-dir must be a directory: {cases_dir}")
 
-        java_files = sorted(source.rglob("*.java")) if source.is_dir() else [source]
+        retained = [path for path in (baseline, evidence) if path is not None]
+        java_files = comparison_sources(source, retained)
         input_paths = [source, *java_files, *dependency, *config]
         if cases_dir is not None:
             input_paths.append(cases_dir)
         for search_path in (jvm_classpath, jvm_sourcepath):
             if search_path:
                 input_paths.extend(Path(entry) for entry in search_path.split(os.pathsep) if entry)
-        retained = [path for path in (baseline, evidence) if path is not None]
         outputs = _output_paths(export_tests, json_path, report, input_paths, retained)
         cfg = load_config(config, source if source.is_dir() else source.parent)
         if baseline is not None and evidence is not None:
@@ -319,7 +361,7 @@ def verify(
             )
     comparison = summary.get("comparison")
     if comparison:
-        _print_comparison(summary)
+        print_comparison(summary)
     totals = summary["totals"]
     console.print(
         ", ".join(f"{totals[state]} {state}" for state in _STYLES)

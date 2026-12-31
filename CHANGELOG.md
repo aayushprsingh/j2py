@@ -18,6 +18,10 @@ The format follows the repository commit types: `feat`, `fix`, `refactor`, `test
   from translation divergences, policy changes and stale, missing or
   inconsistent evidence. It runs nothing, edits neither directory and exits 1
   when an expectation changed (#932).
+- `j2py translate DIR --incremental --dry-run --baseline OLD --evidence NEW`
+  shows the same Java expectation changes beside edited and stale Python
+  outputs. It reads saved evidence without running either project, calling a
+  provider or writing files. Exit 1 flags changes and gaps for review (#932).
 
 ### Fixed
 - Tests now write stubbed LLM repairs and usage to per-test temporary files.
