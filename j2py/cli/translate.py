@@ -490,7 +490,7 @@ def _translate_single(
         if review_report is not None:
             write_review_report(review_report, [result])
         if not json_output:
-            console.print(result.python_source)
+            console.print(result.python_source, markup=False)
         if result_has_blocking_issues(result, validate=validate):
             raise typer.Exit(code=1)
         return
@@ -900,7 +900,7 @@ def _translate_dir(
                 print_result_summary(result)
                 if dry_run:
                     console.print(f"\n[bold]{result.source_path}[/bold]")
-                    console.print(result.python_source)
+                    console.print(result.python_source, markup=False)
                 elif result.output_path is not None and not result.skipped:
                     write_translation_result(result, result.output_path, cfg)
                 progress.advance(task)
