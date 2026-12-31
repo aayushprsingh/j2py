@@ -148,12 +148,22 @@ def _translate_return_statement(
     ctx.diagnostics.record(node, supported=True, reason="translated return statement")
     if not node.named_children:
         return [f"{indent}return"]
-    value_expr = _return_value_expression(node.named_children[0], ctx)
+    value_expr = _return_value_expression(node.named_children[0], ctx, indent)
     pre = _flush_hoisted_pre_stmts(ctx, indent)
     return pre + [_with_expression_comments(f"{indent}return {value_expr}", ctx)]
 
 
-def _return_value_expression(node: JavaNode, ctx: TranslationContext) -> str:
+def _return_value_expression(node: JavaNode, ctx: TranslationContext, indent: str) -> str:
+    if node.type == "binary_expression":
+        operator = node.child_by_field("operator")
+        if operator is not None and operator.text in {"&&", "||"}:
+            from j2py.translate.expr.binary import _translate_binary_expression
+
+            return _translate_binary_expression(node, ctx, return_indent=indent)
+    if node.type == "ternary_expression":
+        from j2py.translate.expr.ops import _translate_ternary_expression
+
+        return _translate_ternary_expression(node, ctx, return_indent=indent)
     inner = unwrap_parens(node)
     if inner.type in {"assignment_expression", "update_expression"}:
         from j2py.translate.expr.ops import _desugar_embedded_assign

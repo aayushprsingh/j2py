@@ -29,7 +29,15 @@ corpus checkout is needed once the test dependencies are installed.
 | Upstream ordering cases, including an exact minor-version difference of 263, group and artifact order, and snapshot precedence | 9 |
 | Exact group, artifact and snapshot differences checked in both directions | 4 |
 | Independently derived checks of singleton identity, the short constructor, getters and labels | 3 |
+| Exact boolean snapshot results for null, empty and non-empty qualifiers | 3 |
 | Fixture digests, rule-only translation and the loader inventory | 3 |
+
+Before the correction, the translated `is_snapshot()` returned a string for
+any non-null qualifier. The label tests passed because an empty string
+selected the same branch as `False`. The additional tests check the value
+and its type. The unpatched class matched 16 of 16 JVM observations on
+Python 3.11 and 3.12. All nine reduced inputs and the standalone pytest
+replay also passed.
 
 The [pytest port](../tests/case_study/test_jackson_core_version_case_study.py) covers nine of the ten
 [upstream tests](../tests/fixtures/case_study/jackson_core_version/java/VersionClassTest.java).
@@ -123,7 +131,7 @@ one blocked method.
 
 | Reduced method | Matching inputs | Divergent | Blocked | Counterexample or missing dependency |
 |---|---:|---:|---:|---|
-| [isSnapshot](https://github.com/tomanizer/j2py/issues/921) | 1 | 8 | 0 | An empty qualifier returns `""` in Python. Java returns `false`. |
+| [isSnapshot](https://github.com/tomanizer/j2py/issues/921) | 9 | 0 | 0 | A null or empty qualifier now returns `False`. A non-empty one returns `True`. |
 | [compare](https://github.com/tomanizer/j2py/issues/922) | 81 | 0 | 0 | The empty string compared with 😀 now returns −2. |
 | [hashOf](https://github.com/tomanizer/j2py/issues/923) | 0 | 0 | 9 | `dependency:Objects` prevents comparison. |
 | [sameType](https://github.com/tomanizer/j2py/issues/924) | 17 | 64 | 0 | Two non-null strings have the same Java class. Python raises `AttributeError`. |

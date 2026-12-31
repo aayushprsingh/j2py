@@ -31,9 +31,9 @@ import math
 import struct
 import threading
 import weakref
-from collections.abc import Callable, Iterable, Iterator, MutableSet, Sequence
+from collections.abc import Callable, Iterable, Iterator, MutableSet, Sequence, Sized
 from decimal import Decimal
-from typing import Any, ClassVar, Generic, NoReturn, Protocol, TypeGuard, TypeVar, cast
+from typing import Any, ClassVar, Generic, NoReturn, Protocol, TypeGuard, TypeVar, cast, overload
 
 _T_contra = TypeVar("_T_contra", contravariant=True)
 _T = TypeVar("_T")
@@ -66,6 +66,7 @@ __all__ = [
     "_j2py_sqrt",
     "_j2py_unbox",
     "_j2py_is_char",
+    "_j2py_is_empty",
     "_j2py_utf16_length",
     "_j2py_utf16_char",
     "_j2py_compare_to",
@@ -145,6 +146,11 @@ class Optional(Generic[_T]):
     @staticmethod
     def of_nullable(value: _T | None) -> Optional[_T]:
         return Optional(value)
+
+    def is_empty(self) -> bool:
+        return self._value is None
+
+    isEmpty = is_empty
 
     def if_present(self, consumer: Callable[[_T], Any]) -> None:
         if self._value is not None:
@@ -263,15 +269,34 @@ class ObjectName:
 class StringBuilder:
     """Small stand-in for high-frequency ``java.lang.StringBuilder`` usage."""
 
-    def __init__(self, _capacity: int = 0) -> None:
-        self._parts: list[str] = []
+    def __init__(
+        self,
+        _capacity: int | str | StringBuilder | None = 0,
+        *,
+        null_error: type[Exception] = AttributeError,
+        size_error: type[Exception] = ValueError,
+    ) -> None:
+        if _capacity is None:
+            raise null_error("null StringBuilder argument")
+        if isinstance(_capacity, int) and _capacity < 0:
+            raise size_error("negative StringBuilder capacity")
+        self._parts: list[str] = [] if isinstance(_capacity, int) else [str(_capacity)]
+
+    def is_empty(self) -> bool:
+        return not any(self._parts)
+
+    isEmpty = is_empty
 
     def append(self, value: Any, start: int | None = None, end: int | None = None) -> StringBuilder:
         if isinstance(value, list):
             text = "".join(value)
         else:
             text = "null" if value is None else str(value)
-        self._parts.append(text if start is None or end is None else text[start:end])
+        if start is not None and end is not None:
+            # char[] takes an offset and a count. CharSequence takes two endpoints.
+            stop = start + end if isinstance(value, list) else end
+            text = _j2py_utf16_slice(text, start, stop)
+        self._parts.append(text)
         return self
 
     def __str__(self) -> str:
@@ -573,6 +598,36 @@ def _j2py_index(index: int) -> int:
     if index < 0:
         raise IndexError(index)
     return index
+
+
+@overload
+def _j2py_is_empty(
+    value: Sized | Optional[Any] | StringBuilder | None,
+    *,
+    snake_case: bool = True,
+    null_error: type[Exception] = AttributeError,
+) -> bool: ...
+
+
+@overload
+def _j2py_is_empty(
+    value: object, *, snake_case: bool = True, null_error: type[Exception] = AttributeError
+) -> Any: ...
+
+
+def _j2py_is_empty(
+    value: object, *, snake_case: bool = True, null_error: type[Exception] = AttributeError
+) -> Any:
+    """Return a boolean for sized values or the project's own isEmpty result."""
+    if value is None:
+        raise null_error("null isEmpty receiver")
+    method = "is_empty" if snake_case else "isEmpty"
+    predicate = getattr(value, method, None)
+    if callable(predicate):
+        return predicate()
+    if isinstance(value, Sized):
+        return len(value) == 0
+    raise TypeError(f"isEmpty requires a sized value or a {method} method")
 
 
 def _j2py_array_length(

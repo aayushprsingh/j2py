@@ -1,5 +1,7 @@
 """Skeleton translator tests — expressions, literals, and calls."""
 
+from collections.abc import Callable
+
 import pytest
 
 from j2py.analyze.symbols import extract_symbols
@@ -1577,6 +1579,456 @@ def test_multidimensional_array_creation_uses_nested_allocations() -> None:
     assert cube[0][0] is not cube[0][1]
 
 
+def test_is_empty_in_long_return_keeps_both_branches_lazy_and_grouped() -> None:
+    result = translate_source_with_diagnostics(
+        """
+        class Labels {
+            static String label(String text, boolean enabled) {
+                return text == null || text.isEmpty()
+                    ? (enabled ? "missing if enabled" : "else disabled")
+                    : text.substring(0, 1);
+            }
+        }
+        """
+    )
+    assert not result.diagnostics.unhandled
+    label = assert_module_executes(result.source)["Labels"].label
+    assert label(None, True) == "missing if enabled"
+    assert label("", False) == "else disabled"
+    assert label("name", True) == "n"
+    assert all(len(line) <= 88 for line in result.source.splitlines())
+
+
+@pytest.mark.parametrize("snake_case", [True, False])
+@pytest.mark.parametrize(
+    ("value", "empty"),
+    [
+        ("Optional.empty()", True),
+        ('Optional.of("")', False),
+        ("java.util.Optional.ofNullable(null)", True),
+        ("new StringBuilder(16)", True),
+        ('new StringBuilder().append("")', True),
+        ('new StringBuilder().append("v")', False),
+        ('new StringBuilder("v")', False),
+    ],
+)
+def test_is_empty_on_runtime_types(value: str, empty: bool, snake_case: bool) -> None:
+    cfg = CFG.model_copy(update={"snake_case_methods": snake_case})
+    result = translate_source_with_diagnostics(
+        f"""
+        import java.util.Optional;
+        class Check {{
+            static boolean empty() {{ return {value}.isEmpty(); }}
+        }}
+        """,
+        cfg,
+    )
+    assert not result.diagnostics.unhandled
+    assert assert_module_executes(result.source)["Check"].empty() is empty
+
+
+def test_is_empty_returns_booleans_for_strings_and_collections() -> None:
+    source = (FIXTURES / "java/BooleanEmptiness.java").read_text()
+    result = translate_source_with_diagnostics(source)
+    assert not result.diagnostics.unhandled
+    subject = assert_module_executes(result.source)["BooleanEmptiness"]
+    instance = subject()
+    assert instance.has_snapshot() is False
+    instance._snapshot_info = "alpha"
+    assert instance.has_snapshot() is True
+    assert subject.empty("") is True
+    assert subject.empty("alpha") is False
+    assert subject.snapshot(None) is False
+    assert subject.snapshot("") is False
+    assert subject.snapshot(" ") is True
+    assert subject.by_capacity("a") is True
+    assert subject.by_content("a") is False
+    assert subject.by_content("") is True
+    assert subject.assigned([]) is False
+    assert subject.assigned([""]) is True
+    assert subject.has_tags(set()) is False
+    assert subject.has_tags({""}) is True
+    assert subject.has_keys(None) is False
+    assert subject.has_keys({}) is False
+    assert subject.has_keys({"a": 0}) is True
+    with pytest.raises(AttributeError):
+        subject.assigned(None)
+
+
+@pytest.mark.parametrize("custom", [False, True])
+def test_is_empty_checks_null_and_preserves_short_circuiting(custom: bool) -> None:
+    cfg = CFG.model_copy(deep=True)
+    if custom:
+        cfg.exception_map["java.lang.NullPointerException"] = "ValueError"
+    result = translate_source_with_diagnostics(
+        """
+        class C {
+            String read() { return ""; }
+            boolean empty(String value) { return value.isEmpty(); }
+            boolean include(boolean active) { return active && !read().isEmpty(); }
+            boolean skip(boolean bypass) { return bypass || !read().isEmpty(); }
+            int branch() {
+                if (!read().isEmpty()) return 1;
+                return 0;
+            }
+        }
+        """,
+        cfg,
+    )
+    assert not result.diagnostics.unhandled
+    subject = assert_module_executes(result.source)["C"]()
+    assert subject.empty("") is True
+    assert subject.empty("x") is False
+    error = ValueError if custom else AttributeError
+    with pytest.raises(error):
+        subject.empty(None)
+    reads = iter(["alpha", "", "x", "", None])
+    subject.read = lambda: next(reads)
+    assert subject.include(False) is False
+    assert subject.skip(True) is True
+    assert subject.include(True) is True
+    assert subject.skip(False) is False
+    assert subject.branch() == 1
+    assert subject.branch() == 0
+    with pytest.raises(error):
+        subject.include(True)
+    assert list(reads) == []
+
+
+@pytest.mark.parametrize(
+    ("expression", "expected"),
+    [
+        ("!s.isEmpty() & flag", lambda s, flag: bool(s) and flag),
+        ("flag | (!s.isEmpty())", lambda s, flag: flag or bool(s)),
+        ("(!s.isEmpty()) ^ flag", lambda s, flag: bool(s) != flag),
+        ("flag == !s.isEmpty()", lambda s, flag: flag == bool(s)),
+        ("!s.isEmpty() != !flag", lambda s, flag: bool(s) == flag),
+        ("s.isEmpty() & flag", lambda s, flag: not s and flag),
+        ("flag != s.isEmpty()", lambda s, flag: flag != (not s)),
+        ("s.isEmpty() == flag == false", lambda s, flag: bool(s) == flag),
+        ("s.isEmpty() == (flag != true)", lambda s, flag: bool(s) == flag),
+        ('!s.isEmpty() == s.equals("x")', lambda s, flag: bool(s) == (s == "x")),
+        ('s.contains("x") != !s.isEmpty()', lambda s, flag: ("x" in s) != bool(s)),
+        ('!s.isEmpty() & s.equals("x")', lambda s, flag: bool(s) and s == "x"),
+        ('(s.contains("x")) ^ s.isEmpty()', lambda s, flag: ("x" in s) != (not s)),
+    ],
+)
+def test_is_empty_boolean_operands(expression: str, expected: Callable[[str, bool], bool]) -> None:
+    result = translate_source_with_diagnostics(
+        f"class C {{ static boolean check(String s, boolean flag) {{ return {expression}; }} }}"
+    )
+    assert not result.diagnostics.unhandled
+    check = assert_module_executes(result.source)["C"].check
+    for text in ("", "x", "xy", "y"):
+        for flag in (False, True):
+            assert check(text, flag) is expected(text, flag)
+
+
+@pytest.mark.parametrize(
+    ("expression", "expected"),
+    [
+        ('new StringBuilder().append("😀", 1, 2)', False),
+        ('new StringBuilder().append("😀", 1, 1)', True),
+        ("new StringBuilder().append(new char[]{'a', 'b'}, 1, 1)", False),
+        ("new StringBuilder().append(new char[]{'a', 'b'}, 1, 0)", True),
+    ],
+)
+def test_builder_emptiness_after_a_ranged_append(expression: str, expected: bool) -> None:
+    result = translate_source_with_diagnostics(
+        f"class C {{ static boolean empty() {{ return {expression}.toString().isEmpty(); }} }}"
+    )
+    assert not result.diagnostics.unhandled
+    assert assert_module_executes(result.source)["C"].empty() is expected
+
+
+@pytest.mark.parametrize(
+    ("expression", "error"),
+    [
+        ("new StringBuilder(-1)", ValueError),
+        ("new StringBuilder((String) null)", AttributeError),
+        ('new StringBuilder().append("😀", 2, 3)', IndexError),
+        ("new StringBuilder().append(new char[]{'a', 'b'}, 1, 2)", IndexError),
+    ],
+)
+def test_builder_emptiness_does_not_hide_invalid_arguments(
+    expression: str, error: type[Exception]
+) -> None:
+    result = translate_source_with_diagnostics(
+        f"class C {{ static boolean empty() {{ return {expression}.toString().isEmpty(); }} }}"
+    )
+    assert not result.diagnostics.unhandled
+    with pytest.raises(error):
+        assert_module_executes(result.source)["C"].empty()
+
+
+@pytest.mark.parametrize("custom", [False, True])
+def test_builder_capacity_exception_is_catchable(custom: bool) -> None:
+    cfg = CFG.model_copy(deep=True)
+    if custom:
+        cfg.exception_map["java.lang.NegativeArraySizeException"] = "RuntimeError"
+    result = translate_source_with_diagnostics(
+        """
+        class C {
+            static boolean empty(int size) {
+                try {
+                    return new StringBuilder(size).toString().isEmpty();
+                } catch (NegativeArraySizeException invalid) {
+                    return false;
+                }
+            }
+            static boolean direct(int size) {
+                return new StringBuilder(size).toString().isEmpty();
+            }
+        }
+        """,
+        cfg,
+    )
+    assert not result.diagnostics.unhandled
+    subject = assert_module_executes(result.source)["C"]
+    assert subject.empty(1) is True
+    assert subject.empty(-1) is False
+    with pytest.raises(RuntimeError if custom else ValueError):
+        subject.direct(-1)
+
+
+def test_builder_emptiness_reports_unresolved_capacity_or_content() -> None:
+    result = translate_source_with_diagnostics(
+        """
+        class C {
+            static boolean empty(Source input) {
+                return new StringBuilder(input.initial()).toString().isEmpty();
+            }
+        }
+        """
+    )
+    assert any(
+        "StringBuilder" in gap.reason and "capacity" in gap.reason
+        for gap in result.diagnostics.unhandled
+    )
+
+
+def test_is_empty_on_literals_with_a_project_string_type() -> None:
+    result = translate_source_with_diagnostics(
+        """
+        class Labels {
+            static class String { int isEmpty() { return 7; } }
+            static boolean literal() { return "".isEmpty(); }
+            static boolean grouped() { return ("").isEmpty(); }
+            static boolean joined() { return ("" + "x").isEmpty(); }
+            static boolean choice(boolean pick) { return (pick ? "" : "x").isEmpty(); }
+            static int custom(String value) { return (value).isEmpty(); }
+        }
+        """
+    )
+    assert not result.diagnostics.unhandled
+    labels = assert_module_executes(result.source)["Labels"]
+    assert labels.literal() is True
+    assert labels.grouped() is True
+    assert labels.joined() is False
+    assert labels.choice(True) is True
+    assert labels.choice(False) is False
+    assert labels.custom(labels.String()) == 7
+
+
+@pytest.mark.parametrize("custom", [False, True])
+def test_builder_emptiness_distinguishes_capacity_from_contents(custom: bool) -> None:
+    cfg = CFG.model_copy(deep=True)
+    if custom:
+        cfg.exception_map["java.lang.NullPointerException"] = "ValueError"
+    result = translate_source_with_diagnostics(
+        """
+        class Builder {
+            static boolean literal() { return new StringBuilder('A').toString().isEmpty(); }
+            static boolean text(String s) { return new StringBuilder(s).toString().isEmpty(); }
+            static boolean size(char c) { return new StringBuilder(c).toString().isEmpty(); }
+            static boolean boxed(Character c) { return new StringBuilder(c).toString().isEmpty(); }
+            static boolean at(String s) {
+                return new StringBuilder(s.charAt(0)).toString().isEmpty();
+            }
+            static boolean choice(boolean pick) {
+                return new StringBuilder(pick ? 'a' : 'b').toString().isEmpty();
+            }
+        }
+        """,
+        cfg,
+    )
+    assert not result.diagnostics.unhandled
+    builder = assert_module_executes(result.source)["Builder"]
+    assert builder.literal() is True
+    assert builder.text("A") is False
+    assert builder.text("") is True
+    assert builder.size("A") is True
+    assert builder.boxed("A") is True
+    assert builder.at("abc") is True
+    assert builder.choice(True) is True
+    error = ValueError if custom else AttributeError
+    with pytest.raises(error):
+        builder.boxed(None)
+    with pytest.raises(error):
+        builder.text(None)
+
+
+def test_is_empty_ignores_types_nested_in_unrelated_scopes() -> None:
+    result = translate_source_with_diagnostics(
+        """
+        import java.util.List;
+        class C {
+            static class Other {
+                static class String {}
+                static class List {}
+            }
+            static boolean empty(String text) { return text.isEmpty(); }
+            static boolean items(List<String> values) { return values.isEmpty(); }
+        }
+        """
+    )
+    assert not result.diagnostics.unhandled
+    subject = assert_module_executes(result.source)["C"]
+    assert subject.empty("") is True
+    assert subject.empty("x") is False
+    assert subject.items([]) is True
+    assert subject.items(["x"]) is False
+
+
+def test_is_empty_keeps_the_return_type_of_a_declared_project_method() -> None:
+    result = translate_source_with_diagnostics(
+        """
+        class C {
+            static class Token { int isEmpty() { return 7; } }
+            static class Reader {
+                static int read(Token value) { return value.isEmpty(); }
+            }
+        }
+        """
+    )
+    assert not result.diagnostics.unhandled
+    subject = assert_module_executes(result.source)["C"]
+    assert subject.Reader.read(subject.Token()) == 7
+
+
+def test_is_empty_on_an_imported_collection_mapped_to_a_dict() -> None:
+    result = translate_source_with_diagnostics(
+        """
+        import org.springframework.util.MultiValueMap;
+        class Check {
+            static boolean empty(MultiValueMap<String, String> items) {
+                return items.isEmpty();
+            }
+        }
+        """
+    )
+    assert not result.diagnostics.unhandled
+    empty = assert_module_executes(result.source)["Check"].empty
+    assert empty({}) is True
+    assert empty({"key": []}) is False
+
+
+def test_is_empty_on_a_sorted_set_view_of_a_tree_set() -> None:
+    result = translate_source_with_diagnostics(
+        """
+        import java.util.TreeSet;
+        class C {
+            static boolean empty() {
+                java.util.SortedSet<String> values = new TreeSet<>();
+                return values.isEmpty();
+            }
+        }
+        """
+    )
+    assert not result.diagnostics.unhandled
+    assert assert_module_executes(result.source)["C"].empty() is True
+
+
+@pytest.mark.parametrize("name", ["Token", "List"])
+def test_is_empty_keeps_project_dispatch(name: str) -> None:
+    result = translate_source_with_diagnostics(
+        """
+        class C {
+            static class Token {
+                boolean isEmpty() { return true; }
+                boolean present() { return !this.isEmpty(); }
+            }
+            static boolean accept(Token value) { return !value.isEmpty(); }
+            static boolean items(java.util.List<String> values) { return !values.isEmpty(); }
+        }
+        """.replace("Token", name),
+    )
+    assert not result.diagnostics.unhandled
+    subject = assert_module_executes(result.source)["C"]
+    token = getattr(subject, name)()
+    assert subject.accept(token) is False
+    assert token.present() is False
+    assert subject.items([]) is False
+    assert subject.items(["a"]) is True
+
+
+@pytest.mark.parametrize("snake_case", [True, False])
+def test_is_empty_dispatches_on_project_stream_elements(snake_case: bool) -> None:
+    cfg = CFG.model_copy(update={"snake_case_methods": snake_case})
+    result = translate_source_with_diagnostics(
+        """
+        import java.util.List;
+        import java.util.stream.Collectors;
+
+        class C {
+            static class Token {
+                boolean isEmpty() { return true; }
+            }
+
+            static List<Token> present(List<Token> tokens) {
+                return tokens.stream().filter(t -> !t.isEmpty()).collect(Collectors.toList());
+            }
+        }
+        """,
+        cfg,
+    )
+    assert not result.diagnostics.unhandled
+    subject = assert_module_executes(result.source)["C"]
+
+    class SizedToken(subject.Token):
+        def __len__(self) -> int:
+            return 1
+
+    assert subject.present([SizedToken()]) == []
+    assert subject.present([subject.Token()]) == []
+
+
+@pytest.mark.parametrize("snake_case", [True, False])
+def test_is_empty_keeps_the_value_of_an_untyped_stream_method(snake_case: bool) -> None:
+    cfg = CFG.model_copy(update={"snake_case_methods": snake_case})
+    result = translate_source_with_diagnostics(
+        """
+        import java.util.List;
+        import java.util.stream.Collectors;
+        class Marks {
+            static class Token {
+                String isEmpty() { return "N"; }
+            }
+            static List<String> labels(List<Token> tokens) {
+                return tokens.stream().map(t -> t.isEmpty()).collect(Collectors.toList());
+            }
+        }
+        """,
+        cfg,
+    )
+    subject = assert_module_executes(result.source)["Marks"]
+    assert subject.labels([subject.Token()]) == ["N"]
+    assert not result.diagnostics.unhandled
+
+
+def test_is_empty_keeps_project_static_dispatch() -> None:
+    result = translate_source_with_diagnostics(
+        """
+        class C {
+            static boolean isEmpty() { return true; }
+            static boolean accept() { return !C.isEmpty(); }
+        }
+        """,
+    )
+    assert not result.diagnostics.unhandled
+    assert assert_module_executes(result.source)["C"].accept() is False
+
+
 def test_common_spring_expression_shapes_translate() -> None:
     python_source, coverage = translate_source(
         """
@@ -1609,12 +2061,16 @@ def test_common_spring_expression_shapes_translate() -> None:
     assert coverage == 1.0
     assert "def type_(self) -> type[Any]:" in python_source
     assert "return Expressions" in python_source
-    assert (
-        'return _j2py_array_get(values, 0) if _j2py_array_length(values) > 0 else "default"'
-        in python_source
-    )
+    assert "_j2py_array_get(values, 0)" in python_source
+    assert "_j2py_array_length(values) > 0" in python_source
     assert "is not None" not in python_source
-    assert 'return values and "x" in values' in python_source
+    assert 'return not _j2py_is_empty(values) and "x" in values' in python_source
+    subject = assert_module_executes(python_source)["Expressions"]()
+    assert subject.first([]) == "default"
+    assert subject.first(["a", "b"]) == "a"
+    assert subject.has([]) is False
+    assert subject.has(["y"]) is False
+    assert subject.has(["x"]) is True
     assert "return values[0]" in python_source
     assert "return [1, 2]" in python_source
     assert_valid_python(python_source)
@@ -5300,10 +5756,10 @@ def test_multiline_ternary_ignores_comments_around_string_concatenation() -> Non
 
     assert result.coverage == 1.0
     assert not result.diagnostics.unhandled
-    assert (
-        'return f"[{_j2py_string_value(name)}]" if enabled '
-        'else f"missing:{_j2py_string_value(name)}"' in result.source
-    )
+    label = assert_module_executes(result.source)["Ternaries"]().label
+    assert label(True, "a") == "[a]"
+    assert label(False, "b") == "missing:b"
+    assert all(len(line) <= 88 for line in result.source.splitlines())
     assert "malformed ternary expression" not in result.source
     assert "display name" not in result.source
     assert "fallback label" not in result.source

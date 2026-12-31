@@ -27,6 +27,13 @@ The format follows the repository commit types: `feat`, `fix`, `refactor`, `test
 - Tests now write stubbed LLM repairs and usage to per-test temporary files.
   Ordinary runs leave the checkout's harvest logs unchanged. Explicit
   `live_llm` tests retain their configured log destinations (#944).
+- Negating `isEmpty()` on a string or collection returns a boolean even
+  when the result is assigned or returned. The receiver runs once and a
+  null receiver raises the configured exception. The same checks cover
+  mapped collections, `Optional` and `StringBuilder`. Comparisons with
+  `equals` or `contains` keep their Java grouping. `StringBuilder` now
+  distinguishes character capacities from initial text, checks negative
+  capacities and counts UTF-16 units in ranged appends (#921).
 - Building the 0.11.0 candidate from a checkout with a shared uv cache now
   excludes cached sources and unrelated nested projects. The distribution
   check rejects unexpected roots and nested `.uv-cache` directories (#940).

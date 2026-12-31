@@ -99,14 +99,6 @@ FUTURE_TARGETS: tuple[TranslationTarget, ...] = (
     ),
     TranslationTarget(
         fixture="VersionQualifierProbe.java",
-        tracking="issue-921",
-        raises=AssertionError,
-        reason="Negating isEmpty in a short circuit must yield a boolean",
-        expected_fragments=("def is_snapshot(",),
-        calls=(("is_snapshot", ("",), False), ("is_snapshot", ("a",), True)),
-    ),
-    TranslationTarget(
-        fixture="VersionQualifierProbe.java",
         tracking="issue-923",
         raises=NameError,
         reason="Objects.hashCode must resolve Java String and null operands",
@@ -191,6 +183,17 @@ def test_future_targets_empty_state_is_explicitly_documented() -> None:
             "intentional while no deferred concrete construct gap has been selected" in doc_content
         )
         assert "strict `TranslationTarget`" in doc_content
+
+
+def test_graduated_snapshot_flag_is_boolean() -> None:
+    parsed = parse_file(TARGET_FIXTURES / "VersionQualifierProbe.java")
+    result = translate_skeleton_with_diagnostics(parsed, extract_symbols(parsed), CFG)
+    assert result.coverage == 1.0
+    assert not result.diagnostics.unhandled
+    probe = load_translated_module(result.source, "_SnapshotProbe").VersionQualifierProbe
+    assert probe.is_snapshot(None) is False
+    assert probe.is_snapshot("") is False
+    assert probe.is_snapshot("a") is True
 
 
 def test_future_targets_have_actionable_contract_metadata() -> None:

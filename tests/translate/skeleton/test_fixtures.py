@@ -33,6 +33,7 @@ from tests.translate.skeleton.helpers import (
         ("AssertProbe", 1.0),
         ("LazyReads", 1.0),
         ("StreamSorted", 1.0),
+        ("BooleanEmptiness", 1.0),
         ("QualifiedException", 1.0),
         ("Utf16Overload", 1.0),
         ("StringCompare", 1.0),
@@ -77,6 +78,12 @@ def test_utf16_overload_validates_with_the_cli_defaults() -> None:
 
 def test_string_compare_validates_with_the_cli_defaults() -> None:
     path = FIXTURES / "python/StringCompare.py"
+    validation = validate_source(path.read_text(), path)
+    assert validation.ok, validation.ruff_errors + validation.mypy_errors
+
+
+def test_boolean_emptiness_validates_with_the_cli_defaults() -> None:
+    path = FIXTURES / "python/BooleanEmptiness.py"
     validation = validate_source(path.read_text(), path)
     assert validation.ok, validation.ruff_errors + validation.mypy_errors
 
