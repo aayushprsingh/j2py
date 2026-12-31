@@ -24,6 +24,12 @@ The format follows the repository commit types: `feat`, `fix`, `refactor`, `test
   provider or writing files. Exit 1 flags changes and gaps for review (#932).
 
 ### Fixed
+- A cached mypy error can no longer turn into a pass when it names an old
+  temporary directory. j2py rechecks those files without the cache and reports
+  incomplete validation if it cannot account for a checker failure. Incremental
+  runs refresh checks when a sibling module or the bundled runtime changes.
+  Package imports stay visible, including in a new temporary directory when
+  the mypy daemon is enabled (#965).
 - Tests now write stubbed LLM repairs and usage to per-test temporary files.
   Ordinary runs leave the checkout's harvest logs unchanged. Explicit
   `live_llm` tests retain their configured log destinations (#944).
